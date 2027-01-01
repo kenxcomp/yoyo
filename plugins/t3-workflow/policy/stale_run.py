@@ -75,7 +75,7 @@ class Limit:
         """Observe the run. By default with the members of its intent, which prove a group without its leader."""
         self.require_time()
         if members is None:
-            members = _members(run)
+            members = witness_members(run)
         return process_identity.observe(run, members=members, system=self.system, timeout=self.remaining())
 
 
@@ -232,8 +232,8 @@ def has_termination_marker(run):
     return isinstance(run, dict) and bool((run.get("watch") or {}).get("termination"))
 
 
-def _members(run):
-    """The witnesses that the cancellation or the timeout of this run has recorded."""
+def witness_members(run):
+    """The witnesses that the cancellation or the timeout of this run has recorded. The drift scan reads them too."""
     intent = run.get("cancel") or (run.get("watch") or {}).get("termination") or {}
     return tuple((row["pid"], row["start"]) for row in intent.get("members") or ())
 
@@ -311,7 +311,7 @@ def outcome_of(sent, unsignalled=ENDED):
 def _escalate(gate, run, is_own):
     """End the group of a run with a committed intent and close the run."""
     run_id, sent = run["runId"], []
-    seen, _ = end_group(gate, run, _members(run), sent)
+    seen, _ = end_group(gate, run, witness_members(run), sent)
     outcome = outcome_of(sent, ENDED if is_own else TERMINATED)
     if not seen.group_ended:
         return (INCOMPLETE if seen.status == OWNED_LIVE else RETAINED), seen.reason
@@ -373,7 +373,7 @@ def recover_marked_timeout(gate, run_id, *, allow_signal):
             if not allow_signal:
                 return ALIVE, seen.reason
             sent = []
-            seen, members = end_group(gate, run, _members(run) or seen.members, sent)
+            seen, members = end_group(gate, run, witness_members(run) or seen.members, sent)
             outcome = outcome_of(sent, TERMINATED)
             if not seen.group_ended:
                 _mark_incomplete(gate, run_id, members)

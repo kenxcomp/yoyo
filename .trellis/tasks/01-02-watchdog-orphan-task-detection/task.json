@@ -1,0 +1,31 @@
+{
+  "id": "watchdog-orphan-task-detection",
+  "name": "watchdog-orphan-task-detection",
+  "title": "Detect post-restart orphan running tasks and stalled test-gate runs in group watchdog (Issue #73)",
+  "description": "GitHub Issue #73 (https://github.com/kenxcomp/yoyo/issues/73): Extend group watchdog (watchdog.py, drift.py) and Dispatcher reconciliation (reconcile.py / watchdog-template.md / t3-flow.py) to detect post-restart orphan running tasks and orphaned/stalled managed t3-test-gate runs reusing P1 activeRun.watch metadata and process_identity checks, surfacing structured actionable alerts and recovery paths to the Coordinator.",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "zy06637",
+  "assignee": "zy06637",
+  "createdAt": "2027-01-02",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "github_issue": "73",
+    "github_issue_url": "https://github.com/kenxcomp/yoyo/issues/73",
+    "related_issue": "https://github.com/kenxcomp/kenledger/issues/54",
+    "handoff_id": "xh-598af44bbc3c1121be1549223d23a853"
+  }
+}

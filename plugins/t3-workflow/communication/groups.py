@@ -55,7 +55,7 @@ __all__ = [
     "normalize_target_ref", "now_iso", "record_content_digest", "record_digest",
     "overlay_v2_task", "publish_immutable_json", "read_private_json", "rebind_lead_outbox", "receipts_dir",
     "ref_digest", "refresh_threshold", "repo_groups_lock", "require_active_group",
-    "scan_groups", "task_is_open", "transfer_lead", "verify_task_identity", "wake",
+    "scan_groups", "task_is_open", "transfer_lead", "verify_task_identity", "verify_task_identity_against_group", "wake",
 ]
 
 
@@ -279,12 +279,32 @@ def bind_dispatcher(repo, *, group_id, dispatcher_thread, dispatcher_link="",
             }
 
 
-def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require_host=True):
-    """Unified read-only identity verifier for legacy v1 and grouped v2 tasks (I-2)."""
+def _verified_route(repo, meta, task):
     route = meta["modelConfig"]["_routing"]
     require(type(route["version"]) is int and route["version"] == 1
             and route["task"] == task
             and route["project"] == project_key(repo), "model routing scope mismatch")
+    return route
+
+
+def _verify_membership(group, meta, route):
+    require(route.get("groupId") == group["groupId"] and route["thread"] == group["groupScopeId"],
+            "grouped task scope mismatch")
+    valid_dispatchers = set(group.get("retiredDispatchers") or [])
+    if group.get("activeDispatcherThreadId"):
+        valid_dispatchers.add(group["activeDispatcherThreadId"])
+    require(meta["coordinatorThreadId"] in valid_dispatchers,
+            "grouped task coordinatorThreadId is not a dispatcher of this group")
+
+
+def verify_task_identity_against_group(repo, group, meta, task):
+    """Verify a grouped task against a group record that the caller has read. No other group file is opened (I-37)."""
+    _verify_membership(group, meta, _verified_route(repo, meta, task))
+
+
+def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require_host=True):
+    """Unified read-only identity verifier for legacy v1 and grouped v2 tasks (I-2)."""
+    route = _verified_route(repo, meta, task)
     if require_host:
         require(meta["modelConfig"].get("HOST"), "missing HOST")
     group_id = route.get("groupId")
@@ -295,12 +315,7 @@ def verify_task_identity(repo, meta, task, coordinator_or_scope=None, *, require
     require(isinstance(group_id, str) and group_id.strip(), "invalid routing groupId")
     group = find_group(repo, group_id=group_id, strict=True)
     require(group is not None, "unknown project group for task")
-    require(route["thread"] == group["groupScopeId"], "grouped task scope mismatch")
-    valid_dispatchers = set(group.get("retiredDispatchers") or [])
-    if group.get("activeDispatcherThreadId"):
-        valid_dispatchers.add(group["activeDispatcherThreadId"])
-    require(meta["coordinatorThreadId"] in valid_dispatchers,
-            "grouped task coordinatorThreadId is not a dispatcher of this group")
+    _verify_membership(group, meta, route)
     if coordinator_or_scope is not None:
         require(coordinator_or_scope in (group["groupScopeId"], meta["coordinatorThreadId"]),
                 "wrong grouped coordinator scope")
@@ -519,8 +534,12 @@ def _scan_receipts(repo, group_id, *, active=True):
 
 
 def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=None, lead_thread=None,
-          task_id=None, page=1, page_size=20):
-    """Strictly read-only group board projection (I-14)."""
+          task_id=None, page=1, page_size=20, thread_observations=None):
+    """Strictly read-only group board projection (I-14).
+
+    `thread_observations` are files with saved host answers. `task_id` is the first task whose processes are probed, so
+    it gets a proof even when the budget of a whole scan ends before it. The drift summary still covers every task.
+    """
     require(page >= 1 and 1 <= page_size <= 100, "invalid pagination")
     if all_streams:
         require(group_id is None and lead_thread is None and stream is None,
@@ -542,7 +561,8 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
     else:
         selected = scan_groups(repo, strict=True)
         single_mode = False
-    from . import drift, kenotex_signal, lead_turns
+    from . import drift, kenotex_signal, lead_turns, run_diagnostics, worker_observations
+    scan = run_diagnostics.Scan(worker_observations.load(thread_observations))
     kctx = kenotex_signal.KenotexCommandContext(total_budget_sec=2.0)
     items = []
     for g in selected:
@@ -573,14 +593,17 @@ def board(repo, *, target_ref=None, stream=None, all_streams=False, group_id=Non
             "refreshThreshold": refresh_threshold(g), "tasks": task_entries, "totalTasks": len(tasks),
             "pendingCommands": pending_cmds, "openDecisions": open_decisions, "pendingOutbox": pending_outbox,
             "receipts": _scan_receipts(repo, g["groupId"], active=is_active),
-            "drift": drift.compute_group_drift(repo, g, kenotex_ctx=kctx if is_active else None),
+            "drift": drift.compute_group_drift(repo, g, kenotex_ctx=kctx if is_active else None, scan=scan,
+                                               first_task=task_id),
             "consensus": g.get("consensus") or [],
             **lead_turns.board_fields(repo, g), **lead_turns.rotation_field(g),
         })
     from wip import projection
+    errors = scan.evidence.unattached_errors()
+    noted = {"observationErrors": errors} if errors else {}
     if single_mode:
-        return projection.on_board({"found": bool(items), "group": items[0] if items else None}, items)
-    out = {"groups": items, "count": len(items)}
+        return projection.on_board({"found": bool(items), "group": items[0] if items else None, **noted}, items)
+    out = {"groups": items, "count": len(items), **noted}
     if target_ref is not None:
         out["targetRef"] = normalize_target_ref(target_ref)
     return projection.on_board(out, items)

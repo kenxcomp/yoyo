@@ -35,6 +35,11 @@ def _wip_ended(root, *, no_send=False, **rows):
     return note
 
 
+def _add_observations(parser):
+    parser.add_argument("--thread-observations", action="append", metavar="FILE",
+                        help="saved t3_thread_read or t3_thread_list answers; repeatable, - once for stdin")
+
+
 def register_group_parser(commands):
     g = commands.add_parser("group", help="Project Group control plane & read-only projections")
     sub = g.add_subparsers(dest="group_op", required=True)
@@ -78,6 +83,7 @@ def register_group_parser(commands):
     c.add_argument("--page", type=int, default=1)
     c.add_argument("--page-size", type=int, default=20)
     c.add_argument("--json", action="store_true")
+    _add_observations(c)
 
     c = sub.add_parser("submit")
     source = c.add_mutually_exclusive_group(required=True)
@@ -241,6 +247,7 @@ def register_group_parser(commands):
     c.add_argument("--publication", help="authoritative remote PR observation JSON file")
     c.add_argument("--confirm-command-id")
     c.add_argument("--resume-convergence", action="store_true")
+    _add_observations(c)
     c.add_argument("--json", action="store_true")
     c.add_argument("--deliver", action="store_true")
     c.add_argument("--no-send", action="store_true")
@@ -291,6 +298,9 @@ def register_group_parser(commands):
     c = sub.add_parser("watchdog")
     c.add_argument("--json", action="store_true")
     c.add_argument("--include-autonomous", action="store_true")
+    c.add_argument("--list-thread-reads", action="store_true",
+                   help="also return the host reads that could show an idle Worker")
+    _add_observations(c)
 
 
 def _patrol_role(args):
@@ -330,6 +340,8 @@ def dispatch_group(root, args):
 
 def _dispatch(root, args):
     op = args.group_op
+    # A caller can build the namespace itself, without the options that a later version has added.
+    observations = getattr(args, "thread_observations", None)
     if op == "validate":
         validate(args.kind, _read_json(args.file))
         return {"valid": True}
@@ -377,7 +389,7 @@ def _dispatch(root, args):
         return groups.board(
             root, target_ref=args.target, stream=args.stream, all_streams=args.all_streams,
             group_id=args.group, lead_thread=args.lead, task_id=args.task,
-            page=args.page, page_size=args.page_size,
+            page=args.page, page_size=args.page_size, thread_observations=observations,
         )
     if op == "submit":
         if args.decision is not None:
@@ -556,7 +568,8 @@ def _dispatch(root, args):
         )
     if op == "reconcile":
         if not args.task and not args.resume_convergence and not args.receipt_id:
-            return reconcile.list_candidates(root, group_id=args.group)
+            return reconcile.list_candidates(root, group_id=args.group, thread_observations=observations)
+        require(not observations, "--thread-observations is only for the read-only listing of group reconcile")
         require(args.task and args.dispatcher and args.epoch is not None,
                 "reconcile write requires --task, --dispatcher, and --epoch")
         if args.resume_convergence:
@@ -628,5 +641,8 @@ def _dispatch(root, args):
         return lead_rotate.run(root, args)
     if op == "watchdog":
         from . import watchdog
-        return watchdog.run_watchdog(root, include_autonomous=bool(args.include_autonomous))
+        return watchdog.run_watchdog(
+            root, include_autonomous=bool(args.include_autonomous), thread_observations=observations,
+            list_thread_reads=bool(getattr(args, "list_thread_reads", False)),
+        )
     require(False, f"unknown group op: {op}")

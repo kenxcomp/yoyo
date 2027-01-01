@@ -62,11 +62,24 @@ def _is_already_consumed_event(rec, receipt_id, payload_digest, observed_run_id,
     return None, None
 
 
-def list_candidates(repo, *, group_id):
-    """Strictly read-only enumeration of unconsumed continuation/publication/result receipts."""
+def list_candidates(repo, *, group_id, thread_observations=None):
+    """Strictly read-only enumeration of unconsumed continuation/publication/result receipts and of runtime diagnostics.
+
+    An actionable diagnostic has a `notification` for `group notify`. Nothing is sent or recorded here.
+    """
+    from . import drift, run_diagnostics, worker_observations
     group = find_group(repo, group_id=group_id, strict=True)
     require(group is not None, "unknown project group")
-    return candidates_of(repo, group)
+    scan = run_diagnostics.Scan(worker_observations.load(thread_observations))
+    found = drift.compute_group_drift(repo, group, scan=scan)["taskDrifts"]
+    diagnostics = [item for _, result in sorted(found.items()) for item in result["drifts"]
+                   if item["code"] in run_diagnostics.CODES]
+    notices = [run_diagnostics.notification(group, item) for item in diagnostics]
+    errors = scan.evidence.unattached_errors()
+    return {**candidates_of(repo, group),
+            "diagnostics": [{**item, "notification": notice} if notice else item
+                            for item, notice in zip(diagnostics, notices)],
+            **({"observationErrors": errors} if errors else {})}
 
 
 def _published_state(worktree):
@@ -79,7 +92,7 @@ def _published_state(worktree):
 
 
 def candidates_of(repo, group, *, flows=None):
-    """`list_candidates` for a group record that the caller has read, also under its lock.
+    """The receipts of `list_candidates` for a group record that the caller has read, also under its lock.
 
     `flows` holds the flow records that the caller has read already. Without it each one is read here.
     A worktree is probed only for a publication that nothing else settles.
@@ -114,28 +127,28 @@ def candidates_of(repo, group, *, flows=None):
             )
             try:
                 data = continuation.validate_receipt_shape(read_private_json(entry), kind_hint=kind_hint)
+                tid = data.get("taskId")
+                rec = flows.get(tid) or {}
+                rid = data.get("receiptId") or entry.stem
+                if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
+                    if settlement.receipt_state(tasks.get(tid), data, rec, receipt_id=rid) != "actionable":
+                        continue
+                    if tid in flows and tid not in published:
+                        wt = rec.get("worker") or tasks[tid].get("worktreePath")
+                        published[tid] = _published_state(wt) if wt else (None, None)
+                    cur_pr, cur_hd = published.get(tid, (None, None))
+                    if settlement.receipt_state(
+                        tasks.get(tid), data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
+                    ) != "actionable":
+                        continue
+                    candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
+                else:
+                    if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
+                        continue
+                    candidates.append({"kind": data.get("kind") or "result", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
             except Exception as exc:
+                # A damaged flow record breaks only the receipts of its own task (I-31).
                 errors.append({"file": entry.name, "error": str(exc)})
-                continue
-            tid = data.get("taskId")
-            rec = flows.get(tid) or {}
-            rid = data.get("receiptId") or entry.stem
-            if data.get("kind") == "pr.published" or entry.name.startswith(f"pub-{group_id}-"):
-                if settlement.receipt_state(tasks.get(tid), data, rec, receipt_id=rid) != "actionable":
-                    continue
-                if tid in flows and tid not in published:
-                    wt = rec.get("worker") or tasks[tid].get("worktreePath")
-                    published[tid] = _published_state(wt) if wt else (None, None)
-                cur_pr, cur_hd = published.get(tid, (None, None))
-                if settlement.receipt_state(
-                    tasks.get(tid), data, rec, receipt_id=rid, current_pr_url=cur_pr, current_head=cur_hd,
-                ) != "actionable":
-                    continue
-                candidates.append({"kind": "publication", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
-            else:
-                if continuation.classify_receipt_state(data, rec, receipt_id=rid) != "actionable":
-                    continue
-                candidates.append({"kind": data.get("kind") or "result", "taskId": tid, "receiptId": rid, "file": entry.name, "receipt": data})
     return {"groupId": group_id, "epoch": group["epoch"], "candidates": candidates,
             "pendingConvergences": pending_convs, "errors": errors}
 

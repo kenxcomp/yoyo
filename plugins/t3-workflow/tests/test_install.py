@@ -187,6 +187,8 @@ class Installation(unittest.TestCase):
             ("t3-workflow", "communication/lead_followup.py"),
             ("t3-workflow", "communication/lead_rotate.py"),
             ("t3-workflow", "communication/lead_turns.py"),
+            ("t3-workflow", "communication/worker_observations.py"),
+            ("t3-workflow", "communication/run_diagnostics.py"),
             ("t3-workflow", "references/watchdog-template.md"),
         ):
             with self.subTest(plugin=name, file=file):

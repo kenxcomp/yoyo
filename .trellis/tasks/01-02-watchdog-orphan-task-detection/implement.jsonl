@@ -1,0 +1,18 @@
+{"file": "plugins/t3-workflow/communication/watchdog.py", "reason": "Read-only group watchdog aggregator, --thread-observations and --list-thread-reads wiring, command-level observationErrors"}
+{"file": "plugins/t3-workflow/communication/drift.py", "reason": "Shared read-only drift engine, sanitized Git env state/HEAD lookup, non-object state root error, include_runtime_diagnostics toggle, orphan and managed-run integration"}
+{"file": "plugins/t3-workflow/communication/reconcile.py", "reason": "Public list_candidates diagnostics projection and canonical notification suggestion builder while keeping candidates_of receipt-only"}
+{"file": "plugins/t3-workflow/communication/group_cli.py", "reason": "CLI parser and getattr-safe dispatch for --thread-observations and --list-thread-reads across watchdog, board, and read-only reconcile"}
+{"file": "plugins/t3-workflow/communication/groups.py", "reason": "Pure in-memory verify_task_identity_against_group helper and scoped --task probe budget priority on group board"}
+{"file": "plugins/t3-workflow/communication/host_response.py", "reason": "Canonical T3 host thread header and listing row decoders reused by worker_observations.py"}
+{"file": "plugins/t3-workflow/communication/lead_evidence.py", "reason": "environment_of(thread) helper and saved-answer conventions reused for anchored local environment matching"}
+{"file": "plugins/t3-workflow/communication/lead_turns.py", "reason": "Monotonic run ordinal parser reused for I-36 run-order classification"}
+{"file": "plugins/t3-workflow/communication/continuation.py", "reason": "Receipt lifecycle classifier, resolve_legacy_predecessor adapter, and canonical normal/digest-revision filename helpers"}
+{"file": "plugins/t3-workflow/policy/run_watch.py", "reason": "Shipped P1 LOCK_WAIT_SECONDS and RunWatch._deadlines parity contract for I-33 quiet/wall projection"}
+{"file": "plugins/t3-workflow/policy/process_identity.py", "reason": "Read-only process ownership observer reused with bounded snapshots for managed-run liveness"}
+{"file": "plugins/t3-workflow/policy/stale_run.py", "reason": "Extract shared pure witness_members(run) helper preserving cancel.members precedence"}
+{"file": "plugins/t3-workflow/sidebar/records.py", "reason": "ADVISORY_DRIFT registration for all 10 new diagnostic codes and include_runtime_diagnostics=False in _drift_work"}
+{"file": "plugins/t3-workflow/scripts/install-skills.sh", "reason": "Explicit communication module inventory updated with worker_observations.py and run_diagnostics.py"}
+{"file": "plugins/t3-workflow/references/watchdog-template.md", "reason": "Updated strictly read-only patrol template documenting --list-thread-reads, timestamped capture envelope, new drift codes, and recovery guidance"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Document new diagnostic codes, capture-to-envelope freshness contract, and recovery matrix"}
+{"file": "plugins/t3-workflow/skills/t3-branch-dispatcher/SKILL.md", "reason": "Document Dispatcher diagnostic relay, recovery matrix, and scoped abort-run / board retry procedures"}
+{"file": "plugins/t3-workflow/skills/t3-branch-coordinator/SKILL.md", "reason": "Document Coordinator handling of orphan and stalled test-gate diagnostic milestones"}
