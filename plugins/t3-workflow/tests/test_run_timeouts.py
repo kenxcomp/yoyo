@@ -318,6 +318,12 @@ if released.exists():
                    ready, released, finished]
         if ignored:
             command = ["nohup", *command]
+        else:
+            command = [
+                sys.executable, "-B", "-c",
+                "import os, signal, sys; signal.signal(signal.SIGHUP, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])",
+                *command,
+            ]
         runner = self.start(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop_ready_group, ready)
         self.wait_for(ready.exists, "child readiness", runner=runner)
@@ -711,7 +717,7 @@ time.sleep(18)
         self.assertIsNone(runner.poll(), "Plain abort signaled the stopped runner")
         run, _ = self.assert_settled("stalled", external=True)
         self.assertEqual(run["runId"], run_id)
-        self.assertEqual(run["groupOutcome"], "ended")
+        self.assertEqual(run["groupOutcome"], "terminated")
 
     def check_pause_recovery(self, *, live):
         run_id, _, pid = self.seed_interrupted_timeout(live=live, pause=True)
