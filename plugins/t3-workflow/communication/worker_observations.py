@@ -285,7 +285,7 @@ def _page_rows(recent):
         suffix, supplied, status = ordinal(raw["runId"]), raw.get("ordinal"), raw.get("status")
         is_number, started = type(supplied) is int, raw.get("startedAt")
         is_broken |= ("ordinal" in raw and not is_number or is_number and suffix not in (None, supplied)
-                      or status not in IDLE_STATUSES or started is not None and not is_text(started))
+                      or status not in IDLE_STATUSES or started is not None and utc_seconds(started) is None)
         rows.append((raw["runId"], suffix if suffix is not None else supplied if is_number else None, status,
                      started is not None))
     numbers = [row[1] for row in rows if row[1] is not None]

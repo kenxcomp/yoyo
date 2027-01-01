@@ -139,7 +139,7 @@ def _receipt_verdict(repo, group, facts, sidecars):
     for kind in ("results", "continuations"):
         for _name, stem, data in sidecars[kind]:
             if (any(data.get(name) != value for name, value in scope.items())
-                    or data.get("groupScopeId") not in (None, group["groupScopeId"])
+                    or ("groupScopeId" in data and data["groupScopeId"] != group["groupScopeId"])
                     or continuation.classify_receipt_state(data, rec, receipt_id=data.get("receiptId") or stem)
                     != "actionable"):
                 continue

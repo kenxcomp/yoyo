@@ -267,6 +267,7 @@ class Liveness(Case):
                            ("null status", [{**whole, "status": None}]),
                            ("null ordinal", [{**whole, "ordinal": None}]),
                            ("broken start", [{**whole, "startedAt": 5}]),
+                           ("invalid start string", [{**whole, "startedAt": "bad"}]),
                            ("cancelled after its start", [{**later, "startedAt": at(-30)}, whole])):
             with self.subTest(case=name):
                 self.assertEqual(self.seen(read(recent=page)), ("unknown", "unorderable_run_id"))

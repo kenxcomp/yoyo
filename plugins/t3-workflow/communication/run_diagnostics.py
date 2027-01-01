@@ -306,9 +306,12 @@ def probe_error(subject, reason, **fields):
 
 def _early_read(subject, run, worker):
     """The error about a Worker that was read as ended before this run was claimed, or None."""
-    if worker.state in (IDLE, GONE) and worker.time < int(utc_seconds(run["startedAt"])):
-        return item(OBSERVATION_ERROR, subject, reason="observation_predates_gate_run", gateRunId=run["runId"])
-    return None
+    claimed = utc_seconds(run.get("startedAt")) if isinstance(run, dict) else None
+    if worker.state not in (IDLE, GONE) or claimed is None or worker.time >= int(claimed):
+        return None
+    rid = run.get("runId")
+    return item(OBSERVATION_ERROR, subject, reason="observation_predates_gate_run",
+                **({"gateRunId": rid} if is_text(rid) else {}))
 
 
 def _primary(subject, run, watch, process, worker, common):
@@ -399,7 +402,9 @@ def examine(scan, subject, test_gate, worker, *, check_owner, reread):
     field = _broken_field(run) if isinstance(test_gate, dict) else "testGate"
     if field:
         reason = "malformed_test_gate" if field == "testGate" else "malformed_active_run"
-        return Gate([probe_error(subject, reason, field=field)], None, None, run is not None)
+        early = _early_read(subject, run, worker) if field != "testGate" else None
+        return Gate([probe_error(subject, reason, field=field), *([early] if early else [])], None, None,
+                    run is not None, early is not None)
     process, missing = scan.observe(_probe_view(run, scan.now))
     found, errors = _assess(subject, run, process, missing, worker, scan.now)
     is_early = _early_read(subject, run, worker) is not None
@@ -414,7 +419,7 @@ def examine(scan, subject, test_gate, worker, *, check_owner, reread):
         return Gate([early] if early else [], False, None, False, is_early)
     if _broken_field(current) or _identity(current) != _identity(run):
         # No process of this run was probed, but its claim can still be later than the read of the Worker.
-        early = _early_read(subject, run if _broken_field(current) else current, worker)
+        early = _early_read(subject, current, worker) or _early_read(subject, run, worker)
         return Gate([early] if early else [], True, None, True, early is not None)
     if current != run:
         if _intent(current) != _intent(run):

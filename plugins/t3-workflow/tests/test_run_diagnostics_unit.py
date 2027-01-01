@@ -263,11 +263,19 @@ class Recovery(Case):
                 ("finished", -110, lambda: {"activeRun": None}, (True, ["gate-1"])),
                 ("a later run", -50, lambda: {"activeRun": {**run, "runId": "gate-2", "startedAt": stamp(-10)}},
                  (True, ["gate-2"])),
+                ("a later broken run", -50,
+                 lambda: {"activeRun": {**run, "runId": "gate-2", "pid": "x", "startedAt": stamp(-10)}},
+                 (True, ["gate-2"])),
                 ("broken", -110, lambda: {"activeRun": {**run, "pid": "x"}}, (True, ["gate-1"])),
                 ("unreadable", -110, unreadable, (True, ["gate-1"]))):
             with self.subTest(case=name):
                 gate = self.examine(run, seen=worker(seconds=seconds), again=again)
                 self.assertEqual((gate.observation_predates_gate, [item["gateRunId"] for item in gate.items]), expected)
+        malformed = self.examine({**run, "pid": "x"}, seen=worker(seconds=-110))
+        self.assertTrue(malformed.observation_predates_gate)
+        self.assertEqual([(item["code"], item["reason"]) for item in malformed.items],
+                         [("test_gate_probe_error", "malformed_active_run"),
+                          ("worker_observation_error", "observation_predates_gate_run")])
 
     def test_a_broken_time_of_the_lock_holder_is_no_warning(self):
         """C7: only a usable field of the build guard can name a holder that stands still."""

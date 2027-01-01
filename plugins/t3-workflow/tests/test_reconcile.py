@@ -2081,6 +2081,7 @@ class ReconcileSuiteTest(unittest.TestCase):
                 ("other group", {**full, "groupId": "g-other"}, ["orphan_running_task"]),
                 ("own group scope", {**full, "groupScopeId": self.scope}, []),
                 ("other group scope", {**full, "groupScopeId": "s-other"}, ["orphan_running_task"]),
+                ("null group scope", {**full, "groupScopeId": None}, ["orphan_running_task"]),
                 ("legacy without a Worker", {"request": req, "drop": ("workerThreadId",)}, ["orphan_running_task"]),
                 ("partial", {"request": req, "priorBoundRun": "R1"}, ["orphan_receipt_uncertain"]),
                 ("partial mismatch", {"request": req, "priorBoundRun": "R0"}, ["orphan_running_task"]),
@@ -2151,6 +2152,14 @@ class ReconcileSuiteTest(unittest.TestCase):
                 self.assertEqual([item["code"] for item in items], expected + ["worker_observation_error"])
                 self.assertEqual((items[-1]["reason"], items[-1]["gateRunId"]), ("observation_predates_gate_run", "gate-1"))
                 self.assertEqual(["notification" in item for item in items], [True] * len(expected) + [False])
+        # C2: a malformed pid on an owned run with a valid newer startedAt still suppresses orphan_running_task.
+        run = self._seed_run(started=-100)
+        seed_gate(self.worker, activeRun={**run, "pid": "bad"})
+        found = reconcile.list_candidates(self.repo, group_id=self.gid, thread_observations=[capture])
+        self.assertEqual([(item["code"], item["reason"]) for item in found["diagnostics"]],
+                         [("test_gate_probe_error", "malformed_active_run"),
+                          ("worker_observation_error", "observation_predates_gate_run")])
+        self.assertFalse(any("notification" in item for item in found["diagnostics"]))
 
     def test_a_damaged_flow_record_hides_nothing_of_its_siblings(self):
         """C5 and I-31: one broken record is one drift of its own task, in every read-only command."""
