@@ -596,7 +596,7 @@ def reconcile_receipt(repo, *, group_id, task_id, dispatcher_thread, epoch,
         if disp0 == "proceed" and is_pub and not is_reject_confirm_hint:
             _check_pub_gate1_local(ro_rec, receipt, publication)
 
-    # Lock order: group(EX) -> task(EX) -> rank-4 slot_lock (acquired & released per check).
+    # Lock order: group(EX, rank 3) -> task(EX, rank 4) -> slot_lock (continuation_receipt, rank 6) -> standard_evidence (SH, rank 7).
     with group_transaction(repo, existing["targetRef"], stream=existing.get("stream"), write=True) as group:
         require_active_dispatcher(group, group_id, dispatcher_thread, epoch)
         # Single unified disposition under group EX BEFORE authorize_command (C1).

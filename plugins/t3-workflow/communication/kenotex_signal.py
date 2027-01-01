@@ -29,7 +29,7 @@ def _binding_paths(repo, group_id, task_id):
 
 
 def bind_kenotex(repo, *, group_id, task_id, todo_id, subtask_id=None):
-    """Persist task <-> Kenotex todo/subtask binding under rank-4 kenotex_binding lock (0o600)."""
+    """Persist task <-> Kenotex todo/subtask binding under rank-6 kenotex_binding lock (0o600)."""
     require(isinstance(todo_id, str) and todo_id.strip(), "todoId required")
     group = find_group(repo, group_id=group_id, strict=True)
     require_active_group(group, group_id)

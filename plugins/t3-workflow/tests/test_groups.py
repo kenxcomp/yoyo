@@ -161,6 +161,31 @@ class ProjectGroupInvariantsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "lock order violation"):
                 with groups.group_transaction(self.repo, "main", write=False):
                     pass
+        # Full strict global lock hierarchy including rank-6 leaves -> rank-7 standard_evidence
+        chain = [
+            "workflow_state", "project_enable", "autonomous_session", "repo_groups",
+            "group", "task", "standing_rules", "continuation_receipt", "standard_evidence",
+        ]
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for kind in chain:
+                stack.enter_context(groups.lock_rank_guard(kind))
+        # Reverse standard_evidence -> continuation_receipt (or any lower/equal rank) MUST fail closed
+        with groups.lock_rank_guard("standard_evidence"):
+            for forbidden in list(groups.LOCK_RANKS):
+                with self.subTest(held="standard_evidence", inner=forbidden):
+                    with self.assertRaisesRegex(ValueError, f"cannot acquire {forbidden} while holding standard_evidence"):
+                        with groups.lock_rank_guard(forbidden):
+                            pass
+        # All sibling rank-6 leaves remain mutually non-nestable
+        rank6 = [k for k, r in groups.LOCK_RANKS.items() if r == 6]
+        for outer in rank6:
+            with groups.lock_rank_guard(outer):
+                for inner in rank6:
+                    with self.subTest(outer=outer, inner=inner):
+                        with self.assertRaisesRegex(ValueError, f"cannot acquire {inner} while holding {outer}"):
+                            with groups.lock_rank_guard(inner):
+                                pass
         # Corrupt group file fails closed on read-only board scan
         corrupt = groups.groups_dir(self.repo) / "0000corrupt.json"
         corrupt.write_text("{broken json", encoding="utf-8")

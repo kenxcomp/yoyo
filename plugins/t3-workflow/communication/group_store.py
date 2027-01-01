@@ -24,8 +24,10 @@ PR_PREFIX_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,64}$")
 TARGET_REF_RE = re.compile(r"^refs/heads/[^\x00\s~^:?*\[]+$")
 
 # Strict global lock order (I-1): workflow_state -> project_enable -> autonomous_session -> repo_groups -> group
-# -> task -> standing_rules -> leaf receipts. Only the start and the settlement of a cleanup take workflow_state, the
-# lock of t3-workflow-state.sh, and they give up after a short time, because holders of a group lock start that script.
+# -> task -> standing_rules -> leaf locks (rank 6) -> standard_evidence (rank 7). Only the start and the settlement
+# of a cleanup take workflow_state, the lock of t3-workflow-state.sh, and they give up after a short time, because
+# holders of a group lock start that script. standard_evidence is a pure terminal leaf lock (never acquires another
+# lock) and may be read while holding continuation_receipt during reconcile_receipt / reconcile.confirm.
 LOCK_RANKS = {
     "workflow_state": -1,
     "project_enable": 0,
@@ -34,7 +36,6 @@ LOCK_RANKS = {
     "group": 3,
     "task": 4,
     "standing_rules": 5,
-    "standard_evidence": 6,
     "cleanup_receipt": 6,
     "continuation_receipt": 6,
     "wake_ack": 6,
@@ -42,6 +43,7 @@ LOCK_RANKS = {
     "kenotex_binding": 6,
     "confirm_receipts": 6,
     "wip_registry": 6,
+    "standard_evidence": 7,
 }
 _LOCK_STATE = threading.local()
 
