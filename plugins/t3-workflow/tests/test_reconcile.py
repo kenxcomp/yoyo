@@ -1841,6 +1841,172 @@ class ReconcileSuiteTest(unittest.TestCase):
             [d["code"] for d in drift.compute_task_drift(self.repo, g_after, "task-direct-pr", g_after["tasks"]["task-direct-pr"])["drifts"]],
         )
 
+    def test_standard_reconcile_confirm_apply_acquires_standard_evidence_under_slot_lock(self):
+        """reconcile.confirm (decision: apply) on a Standard-tier task.completed receipt must validate standard_evidence cleanly."""
+        from batches import receipt_path as b_receipt_path
+        from settings import Settings
+
+        task_id = "task-std-reconcile"
+        b = self._batch(task_id, "b-std-1")
+        plan = ["Implement focused change", "Verify Standard evidence"]
+        launch = {
+            "goal": "Implement Standard feature",
+            "dirty": "clean worktree",
+            "branch": "feat/task-1",
+            "workspace": {"type": "existing_worktree", "worktreePath": str(self.worker)},
+            "strategy": "standard",
+            "risk": {
+                "v": 1, "signals": [], "complexity": "low", "impact": "low",
+                "exposure": "low", "recoverability": "high", "uncertainty": "low",
+            },
+            "plan": plan,
+            "meta": {
+                "taskTitle": "Task Standard reconcile", "baseRef": "main", "targetBranch": "main",
+                "expectedBaseSha": self.base_sha, "completionEvidence": ["unit tests"],
+                "workflowTier": "single-track", "tddExemptReason": "focused single-module fix",
+                "publishAuthorized": False, "implementationAuthorized": True,
+                "hasTrellis": False, "coordinatorThreadId": "D1", "modelConfig": b["modelConfig"],
+            },
+        }
+        cmd = {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-launch-std", "op": "task.launch", "taskId": task_id,
+            "transportMode": "local-v2", "authSource": "user-confirmed", "evidenceRef": "u:std",
+        }
+        group_commands.submit(self.repo, cmd, payload=launch)
+        group_commands.claim(self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-launch-std")
+        prep = json.loads(self._flow(
+            self.repo, "prepare", "--coordinator", self.scope, "--task", task_id,
+            "--project", "proj-1", "--stage", "1", "--tier", "standard",
+            "--launch", str(self._wjson("launch-std", launch)), "--batch", "b-std-1",
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1", "--command-id", "c-launch-std",
+        ).stdout)
+        req = prep["clientRequestId"]
+        self._flow(
+            self.repo, "bind", "--coordinator", self.scope, "--task", task_id,
+            "--project", "proj-1", "--thread", "W1", "--run", "R-STD-1", "--worker", str(self.worker),
+            "--request", req, "--selection", str(self._wjson("sel-std", b["modelSelection"])),
+            "--group", self.gid, "--dispatcher-thread", "D1", "--epoch", "1",
+        )
+        group_commands.complete(self.repo, group_id=self.gid, command_id="c-launch-std", dispatcher_thread="D1", epoch=1)
+
+        st0 = json.loads(self._flow(self.repo, "status", "--coordinator", self.scope, "--task", task_id).stdout)
+        plan_digest = st0["standard"]["planDigest"]
+
+        (self.worker / "std_feature.txt").write_text("implemented\n", encoding="utf-8")
+        _run(["git", "add", "."], self.worker, env=self.env)
+        _run(["git", "commit", "-m", "feat: standard impl"], self.worker, env=self.env)
+        head_sha = _run(["git", "rev-parse", "HEAD"], self.worker, env=self.env).stdout.strip()
+
+        init_meta = dict(launch["meta"], taskThreadId="W1", planDocRef="standard:" + plan_digest)
+        _run(
+            ["bash", str(WORKFLOW_SH), "init", "--file", str(self._wjson("wf-std-init", {
+                "stage": "stage2-implementing", "taskMeta": init_meta,
+            }))],
+            self.worker, env=self.env,
+        )
+
+        # Register independent CR_REVIEWER batch receipt + delegate and pass Standard checkpoint.
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            s_std = Settings(self.repo, self.scope, task_id)
+            rp = b_receipt_path(s_std, "b-std-rev-1")
+            rp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            rp.write_text(json.dumps({
+                "version": 1, "batch": "b-std-rev-1", "roles": ["CR_REVIEWER"],
+                "targets": [{
+                    "role": "CR_REVIEWER", "providerInstanceId": "codex", "driverKind": "codex",
+                    "model": "gpt-6.2-sol", "effortKey": "reasoningEffort", "effort": "medium",
+                    "options": {"reasoningEffort": "medium"},
+                }],
+            }), encoding="utf-8")
+        _run(["bash", str(WORKFLOW_SH), "upsert-delegate", "--json", json.dumps({
+            "role": "CR_REVIEWER", "step": "standard", "generation": 1, "clientRequestId": "b-std-rev-1",
+            "taskId": "rev-std-1", "childThreadId": "rev-std-child-1", "headSha": head_sha,
+            "hasWorktree": False, "terminalState": "completed", "disposition": "integrated",
+        })], self.worker, env=self.env)
+        _run(["bash", str(WORKFLOW_SH), "record-calibration", "--json", json.dumps({
+            "status": "passed", "implementedSha": head_sha, "verifiedTests": ["unit tests"],
+            "alignmentSummary": "calibrated Standard task",
+        })], self.worker, env=self.env)
+
+        proof = {
+            "v": 1, "head": head_sha, "base": self.base_sha,
+            "reviewer": {
+                "taskId": "rev-std-1", "batch": "b-std-rev-1",
+                "selection": {"providerInstanceId": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "medium"}},
+            },
+            "tester": None, "findings": [], "dispositions": [],
+            "checks": [{"item": "unit tests", "result": "passed", "evidence": "suite#1"}],
+        }
+        cp = json.loads(self._flow(
+            self.worker, "checkpoint", "--request", req, "--thread", "W1",
+            "--file", str(self._wjson("std-proof", proof)),
+        ).stdout)
+        self.assertTrue(cp["ready"])
+        sidecar_path, sidecar_lock = group_commands.standard_evidence_path(self.repo, self.gid, task_id)
+        self.assertTrue(sidecar_path.is_file())
+        self.assertTrue(sidecar_lock.is_file())
+
+        _run(["bash", str(WORKFLOW_SH), "patch", "--file", str(self._wjson("wf-std-done", {
+            "stage": "completed",
+            "crState": {
+                "verifiedSha": head_sha, "reviewedBaseSha": self.base_sha,
+                "lastReviewedHead": head_sha, "publishStatus": "local-only", "prUrl": "",
+            },
+        }))], self.worker, env=self.env)
+
+        # Worker publishes a human-direct Standard delivery receipt.
+        p_res = self._flow(
+            self.worker, "result", "--request", req, "--thread", "W1",
+            "--human-direct", "--op-key", "op-std-delivery",
+        )
+        ev_done = json.loads(p_res.stdout)
+        self.assertEqual(ev_done["event"], "task.completed")
+        meta_done = self._parse_delivery_stderr(p_res.stderr)
+        rid = meta_done["receiptId"]
+        pdig = meta_done["payloadDigest"]
+
+        # 1) Dispatcher observes completed run without attestation -> confirm_required.
+        obs_unverified = {
+            "runId": "R-STD-2", "status": "completed", "idle": True,
+            "triggerSource": "user", "assistantMessages": ["finished without attestation token"],
+        }
+        r1 = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id=task_id, dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation=obs_unverified,
+        )
+        self.assertEqual(r1["action"], "confirm_required")
+        cdid = r1["confirmDecisionId"]
+
+        # 2) Lead confirms via reconcile.confirm (decision: apply) and Dispatcher claims + applies it.
+        group_commands.submit(self.repo, {
+            "version": 1, "groupId": self.gid, "targetRef": "refs/heads/main",
+            "commandId": "c-confirm-std-apply", "op": "reconcile.confirm", "taskId": task_id,
+            "confirmDecisionId": cdid, "receiptId": rid, "payloadDigest": pdig,
+            "observedRunId": "R-STD-2", "expectedHeadSha": head_sha, "decision": "apply",
+            "authSource": "user-confirmed", "evidenceRef": "u:confirm-std-apply",
+        })
+        group_commands.claim(
+            self.repo, group_id=self.gid, dispatcher_thread="D1", epoch=1, command_id="c-confirm-std-apply",
+        )
+        r2 = reconcile.reconcile_receipt(
+            self.repo, group_id=self.gid, task_id=task_id, dispatcher_thread="D1", epoch=1,
+            receipt_id=rid, run_observation=obs_unverified, confirm_command_id="c-confirm-std-apply",
+        )
+        self.assertEqual(r2["action"], "delivered")
+        self.assertEqual(r2["receiptId"], rid)
+        self.assertEqual(r2["confirmDecisionId"], cdid)
+
+        g_after = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        self.assertEqual(g_after["commands"]["c-confirm-std-apply"]["status"], "completed")
+        self.assertEqual(g_after["decisions"][cdid]["status"], "resolved")
+        with flow_store.transaction(self.repo, self.scope, task_id, write=False) as f_after:
+            self.assertEqual(f_after["event"], "task.completed")
+            self.assertEqual(f_after["receipt"], rid)
+            self.assertEqual(f_after["run"], "R-STD-2")
+            self.assertIsNone(f_after.get("pendingGroupConvergence"))
+
 
 if __name__ == "__main__":
     unittest.main()

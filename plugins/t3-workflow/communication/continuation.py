@@ -970,7 +970,7 @@ def assert_no_receipt_conflict(repo, *, group_id, task_id, request_id, logical_k
 
 def write_wake_ack(repo, *, group_id, task_id, receipt_id, receipt_digest, target_thread, epoch, client_request_id,
                    via="auto", allow_digest_update=False, allow_same_epoch_repair=False):
-    """Persist wakeAck under rank-4 wake_ack lock, rejecting stale/mismatched tuples (I-19/I-33, C16)."""
+    """Persist wakeAck under rank-6 wake_ack lock, rejecting stale/mismatched tuples (I-19/I-33, C16)."""
     require(bool(group_id and task_id and receipt_id and receipt_digest and target_thread and client_request_id),
             "incomplete wake-ack tuple")
     require(_is_safe_receipt_id(receipt_id), "invalid wake-ack receiptId")

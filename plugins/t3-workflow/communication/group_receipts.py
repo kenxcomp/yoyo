@@ -36,7 +36,7 @@ def standard_evidence_path(repo, group_id, task_id):
 
 @contextmanager
 def standard_evidence_transaction(repo, group_id, task_id, *, write=False):
-    """Lock-ordered (rank 4: standard_evidence) atomic access to grouped Standard evidence (I-9)."""
+    """Lock-ordered (rank 7: standard_evidence) atomic access to grouped Standard evidence (I-9)."""
     path, lock_path = standard_evidence_path(repo, group_id, task_id)
     if not write and not lock_path.exists():
         if not path.exists():
