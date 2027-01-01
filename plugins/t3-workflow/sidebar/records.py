@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from communication import continuation, drift
+from communication import continuation, drift, run_diagnostics
 from communication.contracts import digest, require
 from communication.group_store import (
     GROUPS_DIR_NAME,
@@ -26,7 +26,7 @@ from . import layout
 
 FLOW_DIR_NAME = "t3-flow-v1"
 ADVISORY_DRIFT = ("worktree_probe_error", "stop_breaker_tripped", "stop_breaker_tripped_group",
-                  "kenotex_completed_without_report")
+                  "kenotex_completed_without_report", *run_diagnostics.CODES)
 
 LEAD, CLOSED_LEAD, FORMER_LEAD, LEGACY = "lead", "closed_lead", "former_lead", "legacy_coordinator"
 DISPATCHER, RETIRED = "dispatcher", "retired_dispatcher"
@@ -396,9 +396,13 @@ def _receipt_errors(repository, group_id):
 
 
 def _drift_work(repository, group, skip_worktree):
-    """Blocking drift. New codes block until they are listed as advisory."""
+    """Blocking drift. New codes block until they are listed as advisory.
+
+    The runtime diagnosis is advisory as a whole, so its process probes would be wasted here.
+    """
     try:
-        report = drift.compute_group_drift(repository.cwd, group, skip_worktree=skip_worktree)
+        report = drift.compute_group_drift(repository.cwd, group, skip_worktree=skip_worktree,
+                                           include_runtime_diagnostics=False)
     except Exception as exc:
         return [("unreadable", "drift", error_text(exc))]
     found = [(item, item.get("role") or "group") for item in report["groupDrifts"]]

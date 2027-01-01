@@ -1,4 +1,5 @@
 """Phase B integration & guard tests: D1(I-23), D5(I-27), D6(I-21), D7(I-28), D8(I-29), D9(I-30), D14(I-32)."""
+import argparse
 import copy
 import json
 import os
@@ -7,14 +8,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "model-settings"))
 
 from home_isolation import isolate_home
-from communication import continuation, group_commands, group_store, groups, reconcile, store as flow_store
+from communication import (continuation, drift, group_cli, group_commands, group_store, groups, reconcile,
+                           run_diagnostics, store as flow_store, watchdog, worker_observations)
+from policy import process_identity
+from stale_run_support import seed_gate, workflow_file
+from test_run_diagnostics_unit import Host, LEADER, RUNNER
 
 FLOW = ROOT / "scripts" / "t3-flow.py"
 WORKFLOW_SH = ROOT / "scripts" / "t3-workflow-state.sh"
@@ -37,6 +44,9 @@ CAPS = {
                     "options": [{"id": "thought_level", "values": ["low", "medium", "high"], "default": "high"}]}],
     }],
 }
+
+# Beyond the largest process ID of macOS and Linux.
+ABSENT = 4999999
 
 
 class ReconcileSuiteTest(unittest.TestCase):
@@ -2006,6 +2016,273 @@ class ReconcileSuiteTest(unittest.TestCase):
             self.assertEqual(f_after["receipt"], rid)
             self.assertEqual(f_after["run"], "R-STD-2")
             self.assertIsNone(f_after.get("pendingGroupConvergence"))
+
+
+    # ---- runtime diagnosis of the drift scan ----
+    def _utc(self, later=0):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + later))
+
+    def _capture(self, *, drop=(), **changes):
+        """A saved read of the idle Worker."""
+        thread = {"threadId": "W1", "projectId": "proj-1", "worktreePath": str(self.worker), "status": "completed",
+                  "latestRunId": "R1", "activeRunId": None, "pendingRequestCount": 0, **changes}
+        thread = {name: value for name, value in thread.items() if name not in drop}
+        return str(self._wjson("capture", {"answers": [{
+            "tool": "t3_thread_read", "args": {"threadId": "W1"}, "observedAt": self._utc(), "result": {"thread": thread}}]}))
+
+    def _seed_run(self, *, started=-60, **changes):
+        """Record a run of the processes of `Host`. The tests pass that table, so no proof depends on this machine."""
+        limits = {"quietTimeoutSeconds": 300, "wallTimeoutSeconds": 3600, "quietSource": "default",
+                  "wallSource": "default", "activity": "running", "lockWaitProtectedMs": 0,
+                  "progressAfterLastLockWait": False, "executionStartedAt": self._utc(started)}
+        run = {"runId": "gate-1", "pid": RUNNER, "pgid": LEADER, "startedAt": self._utc(started),
+               "runnerStart": f"start-{RUNNER}", "groupStart": f"start-{LEADER}", "commandSummary": "pytest -q",
+               "watch": limits, **changes}
+        seed_gate(self.worker, activeRun=run)
+        return run
+
+    def _drifts(self, *paths, system=None, task="task-1"):
+        group = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        scan = run_diagnostics.Scan(worker_observations.load(paths), system=system or Host())
+        found = drift.compute_group_drift(self.repo, group, scan=scan)
+        return found["taskDrifts"].get(task, {"drifts": []})["drifts"]
+
+    def _diagnosed(self, *paths, **options):
+        return [item["code"] for item in self._drifts(*paths, **options) if item["code"] in run_diagnostics.CODES]
+
+    def _receipt(self, slot, **fields):
+        """A result receipt in the slot of the request `slot`. Fields replace those of a receipt without a predecessor."""
+        event = {"v": 1, "stage": 1, "task": "task-1", "request": slot, "head": self.base_sha,
+                 "event": "decision.required", "summary": "Need input", "options": ["A", "B"], "recommendation": "A",
+                 "evidenceRef": "incident"}
+        data = {"version": 1, "kind": "result", "groupId": self.gid, "taskId": "task-1", "workerThreadId": "W1",
+                "event": event, **fields}
+        path = continuation.normal_result_path(self.repo, self.gid, "task-1", slot)
+        group_store.ensure_private_dir(path.parent, create=True)
+        group_store.atomic_write_json(path, data)
+        return path
+
+    def test_partial_or_mismatched_predecessor_result_never_suppresses_orphan(self):
+        """I-38 and D8: in the first scan and in the last look, only a report of the open request covers it."""
+        req, _ = self._launch_task()
+        capture = self._capture()
+        self.assertEqual(self._diagnosed(capture), ["orphan_running_task"])
+        scan_receipts = drift._scan_group_sidecars_failsoft
+        full = {"request": req, "priorRequest": req, "priorBoundRun": "R1", "priorReceipt": ""}
+        for name, fields, expected in (
+                ("complete", full, []),
+                ("no prior receipt key", {"request": req, "priorRequest": req, "priorBoundRun": "R1"}, []),
+                ("other run", {**full, "priorBoundRun": "R0"}, ["orphan_running_task"]),
+                ("other receipt", {**full, "priorReceipt": "x"}, ["orphan_running_task"]),
+                ("other Worker", {**full, "workerThreadId": "W2"}, ["orphan_running_task"]),
+                ("partial", {"request": req, "priorBoundRun": "R1"}, ["orphan_receipt_uncertain"]),
+                ("partial mismatch", {"request": req, "priorBoundRun": "R0"}, ["orphan_running_task"]),
+                ("legacy", {"request": req}, []),
+                ("legacy with the request in its event", {}, []),
+                ("legacy of an archived request", {"event": None}, ["orphan_running_task"])):
+            if "event" in fields:
+                fields = {"event": {"v": 1, "stage": 1, "task": "task-1", "request": "req-archived",
+                                    "head": self.base_sha, "event": "decision.required", "summary": "s",
+                                    "options": ["A", "B"], "recommendation": "A", "evidenceRef": "incident"}}
+            for arrival in ("before the scan", "during the scan"):
+                with self.subTest(case=name, arrival=arrival):
+                    if arrival == "before the scan":
+                        path = self._receipt(req, **fields)
+                        found = self._diagnosed(capture)
+                    else:
+                        pages = iter((lambda: None, lambda: self._receipt(req, **fields)))
+                        def scanned(*args):
+                            next(pages)()
+                            return scan_receipts(*args)
+                        with mock.patch.object(drift, "_scan_group_sidecars_failsoft", side_effect=scanned):
+                            found = self._diagnosed(capture)
+                        self.assertIsNone(next(pages, None))
+                    path.unlink()
+                    self.assertEqual(found, expected)
+
+    def test_unreadable_archived_result_does_not_hide_current_orphan(self):
+        """I-41: the slot in the file name tells whether an unreadable file can hold the open report."""
+        req, _ = self._launch_task()
+        capture = self._capture()
+        read_flow = drift._read_flow_readonly
+        def with_history(*args):
+            rec, error = read_flow(*args)
+            return {**rec, "history": [{"request": name, "run": "R0"} for name in ("old", f"{req}-deadbeef")]}, error
+        result = lambda request: continuation.normal_result_path(self.repo, self.gid, "task-1", request)
+        revision = lambda request: continuation.normal_result_revision_path(
+            self.repo, self.gid, "task-1", request, "0a1b2c3d" + "0" * 56)
+        orphan, uncertain = ["orphan_running_task"], ["orphan_receipt_uncertain"]
+        for name, path, expected in (
+                ("open request", result(req), uncertain), ("its revision", revision(req), uncertain),
+                ("archived request", result("old"), orphan), ("archived revision", revision("old"), orphan),
+                ("archived request that looks like a revision", result(f"{req}-deadbeef"), uncertain),
+                ("unknown request", result("other"), uncertain),
+                ("continuation", continuation.cont_receipt_path(self.repo, self.gid, "task-1", "old", "op"), uncertain)):
+            with self.subTest(case=name), mock.patch.object(drift, "_read_flow_readonly", side_effect=with_history):
+                group_store.ensure_private_dir(path.parent, create=True)
+                path.write_text("{broken")
+                path.chmod(0o600)
+                try:
+                    self.assertEqual(self._diagnosed(capture), expected)
+                    group = groups.find_group(self.repo, group_id=self.gid, strict=True)
+                    report = drift.compute_group_drift(self.repo, group)
+                    self.assertIn({"code": "corrupt_sidecar", "count": 1}, report["groupDrifts"])
+                finally:
+                    path.unlink()
+
+    def test_sanitized_git_env_blocks_git_dir_redirect_on_state_lookup(self):
+        """I-40: an inherited Git directory cannot make the scan read another checkout."""
+        self._launch_task()
+        self._seed_run()
+        capture = self._capture()
+        other = self.tmp / "other"
+        _run(["git", "init", "-b", "main", str(other)], self.tmp, env=self.env)
+        expected = self._diagnosed(capture)
+        self.assertEqual(expected, ["orphan_running_task", "test_gate_run_orphaned"])
+        head = drift._read_worktree_head_readonly(self.worker)
+        for name in ("GIT_DIR", "GIT_COMMON_DIR"):
+            with self.subTest(variable=name), mock.patch.dict(os.environ, {name: str(other / ".git"),
+                                                                           "GIT_WORK_TREE": str(other)}):
+                found, error = drift._read_worktree_state_readonly(self.worker)
+                self.assertEqual((found["testGate"]["activeRun"]["runId"], error), ("gate-1", None))
+                self.assertEqual(drift._reread_gate(self.worker)["activeRun"]["runId"], "gate-1")
+                self.assertEqual(drift._read_worktree_head_readonly(self.worker), head)
+                self.assertEqual(self._diagnosed(capture), expected)
+
+    def test_sibling_corrupt_group_scope_and_non_object_state_root_single_error(self):
+        """I-37: another broken group hides nothing, and a broken state is one error."""
+        self._launch_task()
+        self._seed_run()
+        capture = self._capture()
+        sibling = group_store.groups_dir(self.repo) / "broken.json"
+        sibling.write_text("{")
+        sibling.chmod(0o600)
+        group = group_store.find_groups(self.repo, strict=False)[0]
+        scan = run_diagnostics.Scan(worker_observations.load([capture]), system=Host())
+        found = drift.compute_group_drift(self.repo, group, scan=scan)["taskDrifts"]["task-1"]["drifts"]
+        self.assertEqual([item["code"] for item in found], ["orphan_running_task", "test_gate_run_orphaned"])
+        self.assertEqual(watchdog.run_watchdog(self.repo)["checkedGroupsCount"], 1)
+        for command in (groups.board, reconcile.list_candidates):
+            with self.assertRaisesRegex(ValueError, "corrupt project group file"):
+                command(self.repo, group_id=self.gid)
+        sibling.unlink()
+        for root in ("[]", "null", "7"):
+            with self.subTest(root=root):
+                workflow_file(self.worker).write_text(root)
+                orphan, error = sorted(self._drifts(capture), key=lambda item: item["code"])
+                self.assertEqual(error, {"code": "worktree_probe_error", "detail": "invalid_state_root"})
+                # Nothing is known about a run then, which is not the same as no run.
+                self.assertEqual((orphan["code"], orphan["hasActiveRun"]), ("orphan_running_task", None))
+
+    def test_a_state_of_another_task_is_refused_before_any_probe(self):
+        self._launch_task()
+        self._seed_run()
+        state = json.loads(workflow_file(self.worker).read_text())
+        for name, change in (("wrong thread", {"taskMeta": {**state["taskMeta"], "taskThreadId": "W2"}}),
+                             ("wrong branch", {"taskBranch": "feat/other"}),
+                             ("wrong worktree path", {"worktreeRoot": str(self.repo)}),
+                             ("repository mismatch", {"gitCommonDir": str(self.tmp)}),
+                             ("damaged record (KeyError)", {"taskMeta": {}})):
+            with self.subTest(case=name):
+                workflow_file(self.worker).write_text(json.dumps({**state, **change}))
+                host = Host()
+                items = self._drifts(system=host)
+                self.assertEqual([(item["code"], item["reason"], item["detail"]) for item in items],
+                                 [("test_gate_probe_error", "ownership_mismatch", name)])
+                self.assertEqual(host.limits, [])
+
+    def test_diagnostic_notification_id_tracks_recovery_eligibility_and_replays_idempotently(self):
+        """I-34: a repeated relay is a replay, and a new way to recover is a new message."""
+        self._launch_task()
+        run = self._seed_run(started=-900)
+        seed_gate(self.worker, activeRun={**run, "watch": {**run["watch"], "termination": {
+            "phase": "incomplete", "status": "stalled", "triggeredAt": self._utc(-60), "elapsedMs": 1, "quietMs": 1,
+            "members": [{"pid": LEADER, "start": f"start-{LEADER}"}]}}})
+        seen = []
+        for host, expected in ((Host(is_readable=False), "unknown_inspect"), (Host(), "owned_live_killable"),
+                               (Host(leader=False), "group_ended_settle")):
+            with self.subTest(recovery=expected), mock.patch.object(process_identity, "SYSTEM", host):
+                def relayed():
+                    listed = reconcile.list_candidates(self.repo, group_id=self.gid)["diagnostics"]
+                    found = [item for item in listed if item["code"] == "test_gate_termination_unsettled"]
+                    self.assertEqual([item["terminationRecoveryClass"] for item in found], [expected])
+                    return group_commands.notify(self.repo, found[0]["notification"], dispatcher_thread="D1")
+                first, again = relayed(), relayed()
+                self.assertEqual((first["idempotent"], again["idempotent"]), (False, True))
+                self.assertEqual(first["notification"], again["notification"])
+                seen.append(first["notification"]["notificationId"])
+        self.assertEqual(len(set(seen)), 3)
+
+    def test_an_answer_without_liveness_leaves_only_the_worktree_diagnosis(self):
+        """D13: an incomplete answer proves nothing about the Worker."""
+        self._launch_task()
+        self._seed_run(started=-900)
+        found = self._drifts(self._capture(drop=("pendingRequestCount",)))
+        self.assertEqual([item["code"] for item in found], ["test_gate_run_stalled", "worker_observation_error"])
+        self.assertEqual(found[1]["reason"], "missing_liveness_evidence")
+        orphan = self._drifts(self._capture())[0]
+        self.assertEqual((orphan["code"], orphan["gateRunId"], orphan["runId"], orphan["latestRunRelation"]),
+                         ("orphan_running_task", "gate-1", "R1", "equal"))
+
+    def test_the_commands_read_observations_and_write_nothing(self):
+        self._launch_task()
+        self._seed_run(started=-900, pid=ABSENT, pgid=ABSENT)
+        capture = self._capture()
+        def inventory():
+            roots = (self.repo / ".git", self.worker)
+            return {str(path): (path.lstat().st_mtime_ns, path.read_bytes()) for root in roots
+                    for path in root.rglob("*") if path.is_file()}
+        before = inventory()
+        plain = json.loads(self._flow(self.repo, "group", "watchdog", "--json").stdout)
+        self.assertFalse({"threadReads", "observationErrors"} & plain.keys())
+        listed = json.loads(self._flow(self.repo, "group", "watchdog", "--list-thread-reads", "--json").stdout)
+        self.assertEqual(listed["threadReads"], [{"tool": "t3_thread_read", "args": {"threadId": "W1"}}])
+        option = ("--thread-observations", capture, "--thread-observations", str(self.tmp / "missing"))
+        found = json.loads(self._flow(self.repo, "group", "watchdog", *option, "--json").stdout)
+        board = json.loads(self._flow(self.repo, "group", "board", "--group", self.gid, *option, "--json").stdout)
+        one = json.loads(self._flow(self.repo, "group", "board", "--group", self.gid, "--task", "task-1", *option,
+                                    "--json").stdout)
+        candidates = json.loads(self._flow(self.repo, "group", "reconcile", "--group", self.gid, *option).stdout)
+        self.assertEqual(inventory(), before)
+        codes = lambda items: [item["code"] for item in items if item["code"] in run_diagnostics.CODES]
+        for name, answer, items in (
+                ("watchdog", found, found["groupsWithDrift"][0]["taskDrifts"]["task-1"]["drifts"]),
+                ("board", board, board["group"]["drift"]["taskDrifts"]["task-1"]["drifts"]),
+                ("board of one task", one, one["group"]["drift"]["taskDrifts"]["task-1"]["drifts"]),
+                ("reconcile", candidates, candidates["diagnostics"])):
+            with self.subTest(command=name):
+                self.assertEqual(codes(items), ["orphan_running_task", "test_gate_run_stale"])
+                self.assertEqual(answer["observationErrors"], [{"source": 1, "reason": "unreadable_input"}])
+        group = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        receipts = reconcile.candidates_of(self.repo, group)
+        self.assertNotIn("diagnostics", receipts)
+        self.assertEqual({name: candidates[name] for name in receipts}, receipts)
+        for write in (("--task", "task-1"), ("--receipt-id", "x"), ("--resume-convergence",)):
+            with self.subTest(write=write):
+                refused = self._flow(self.repo, "group", "reconcile", "--group", self.gid, *write, *option, ok=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("--thread-observations is only for the read-only listing", refused.stderr)
+
+    def test_callers_without_the_new_options_still_work(self):
+        """D12: a caller can build the namespace of an older version."""
+        self._launch_task()
+        none = dict(group=self.gid, json=True)
+        for name, fields in (("watchdog", dict(include_autonomous=False)),
+                             ("board", dict(target=None, stream=None, all_streams=False, lead=None, task=None, page=1, page_size=20)),
+                             ("reconcile", dict(task=None, receipt_id=None, resume_convergence=False))):
+            with self.subTest(command=name):
+                args = argparse.Namespace(group_op=name, **none, **fields)
+                self.assertIsInstance(group_cli.dispatch_group(self.repo, args), dict)
+
+    def test_the_sidebar_probes_no_process_and_no_diagnosis_blocks(self):
+        self._launch_task()
+        self._seed_run(started=-900)
+        from sidebar import records
+        group = groups.find_group(self.repo, group_id=self.gid, strict=True)
+        with mock.patch.object(run_diagnostics, "examine", side_effect=AssertionError("probed")):
+            work = records._drift_work(argparse.Namespace(cwd=self.repo), group, frozenset())
+        self.assertFalse([row for row in work if row[1] in run_diagnostics.CODES or row[0] == "unreadable"])
+        self.assertLessEqual(set(run_diagnostics.CODES), set(records.ADVISORY_DRIFT))
 
 
 if __name__ == "__main__":

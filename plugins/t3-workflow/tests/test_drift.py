@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -172,6 +173,27 @@ class DriftAndWatchdogTest(unittest.TestCase):
             self.repo, {"role": "worker", "groupId": self.gid, "taskId": "t1", "threadId": "W1"}
         )
         self.assertEqual(debts, [])
+
+
+    def test_the_requested_task_is_diagnosed_first_and_the_answer_keeps_its_order(self):
+        """The probe budget is shared, so the task of `board --task` must not wait behind the others."""
+        with group_store.group_transaction(self.repo, "refs/heads/main", write=True) as g:
+            for tid in ("t1", "t2", "t3"):
+                g["tasks"][tid] = {"taskId": tid, "transportMode": "local-v2", "status": "running"}
+        order = []
+        def diagnose(repo, group, facts, *rest):
+            order.append(facts.task_id)
+            return [{"code": "test_gate_probe_error", "taskId": facts.task_id}]
+        with mock.patch.object(drift, "_diagnose", side_effect=diagnose):
+            for task, expected in ((None, ["t1", "t2", "t3"]), ("t3", ["t3", "t1", "t2"]), ("x", ["t1", "t2", "t3"])):
+                with self.subTest(task=task):
+                    order.clear()
+                    found = groups.board(self.repo, group_id=self.gid, task_id=task)["group"]["drift"]["taskDrifts"]
+                    self.assertEqual((order, list(found)), (expected, ["t1", "t2", "t3"]))
+            order.clear()
+            group = groups.find_group(self.repo, group_id=self.gid)
+            report = drift.compute_group_drift(self.repo, group, include_runtime_diagnostics=False)
+            self.assertEqual((order, report["taskDrifts"]), ([], {}))
 
 
 if __name__ == "__main__":

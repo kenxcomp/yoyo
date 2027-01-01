@@ -160,8 +160,66 @@ When operating under a Project Group (`t3-branch-coordinator` Main Window + `t3-
 - **Atomic Delivery, Kill-Switch & Multi-Harness Stop Hook (`I-22`, `I-24`, `I-25`)**:
   - Producers support `--deliver` / `--no-send` and `group pending-deliveries --flush [--role lead|dispatcher]` (ACP primary transport; bare `t3` CLI lacking idempotency flags fails safe to `hostCall` + `ackCommand`; kill-switch precedence `--no-send` > `T3_FLOW_AUTO_DELIVER=0` > `~/.config/t3-workflow/reporting.json` / group `autoDeliver: false`).
   - Optional three-harness reporting `Stop` hook (`scripts/t3-reporting-guard.py`, installed independently via `install-skills.sh --hooks-only --reporting-hooks`) uses group-scoped 256-bit HMAC bind keys in `hook-state/bind-key-<groupId>.key` (zero token leakage into `board`/status/business JSON), 6 role-local self-dischargeable debts (`policy/stop_debt.py`), and a single-transaction `turnKey` budget breaker.
-- **Read-Only Drift, Optional Kenotex Signal & Watchdog (`I-31`)**: `group board --json` and `group watchdog --json` (unpaginated, skipping autonomous-mode groups; optional `references/watchdog-template.md`) run per-item fail-soft sidecar/worktree drift checks and optional Kenotex hints (`group bind-kenotex`, ≤1 `/health` probe & ≤2.0s cumulative command HTTP budget).
+- **Read-Only Drift, Optional Kenotex Signal & Watchdog (`I-31`)**: `group board --json` and `group watchdog --json` (unpaginated, skipping autonomous-mode groups; optional `references/watchdog-template.md`) run per-item fail-soft sidecar/worktree drift checks and optional Kenotex hints (`group bind-kenotex`, ≤1 `/health` probe & ≤2.0s cumulative command HTTP budget). Both commands and the listing form of `group reconcile` also diagnose [Workers and test-gate runs](#runtime-diagnosis-of-workers-and-test-gate-runs).
 - **Control Plane Subcommands**: `t3-flow.py group <bootstrap|bind-dispatcher|board|submit|claim|permit|verify-merge|complete|notify|pending-deliveries|freeze-cleanup|bind-cleanup|cleanup-receipt|settle-cleanup|remote-state|task-state|verify-task|wake|reconcile|ack-wake|bind-kenotex|lead-turn|lead-rotate|watchdog|validate|canonicalize>`.
+
+## Runtime diagnosis of Workers and test-gate runs
+
+After a restart of the host a task can stay `running` although its Worker has ended, and a managed test run can stay
+recorded although nobody waits for it. `group watchdog`, `group board` and the listing form of `group reconcile` show
+both. The diagnosis is advice: it writes nothing, ends no process, proves no origin of a receipt and permits no
+transition. All codes are advisory for the sidebar and the retirement.
+
+| Code | Meaning |
+|---|---|
+| `orphan_running_task` | The bound Worker is `idle` or `gone`, and the open request has no report. |
+| `orphan_receipt_uncertain` | The same, but a receipt file that is unreadable or incomplete can hold the report. |
+| `test_gate_termination_unsettled` | A timeout has marked the run, and its termination did not finish. |
+| `test_gate_run_stale` | No recorded process is alive. |
+| `test_gate_run_orphaned` | The Worker has ended, and its run is still recorded. |
+| `test_gate_run_stalled`, `test_gate_run_timed_out` | The run is 30 seconds beyond its quiet or wall limit. `basis: "legacy_estimate"` marks a record without a watch, for which 30 minutes count. |
+| `test_gate_lock_holder_stalled` | The build guard reports that the holder of its lock stands still. |
+| `test_gate_probe_error`, `worker_observation_error` | Evidence is missing or contradicts itself. `reason` tells why. This is no finding about the run or the Worker. |
+
+`runId` is the run of the Worker, `gateRunId` the run of the test gate.
+
+**Worker evidence.** The commands read no host themselves. `group watchdog --list-thread-reads` returns the needed calls
+in `threadReads`. Save the unchanged answers and pass the file with `--thread-observations FILE` (repeatable, `-` once
+for stdin, 8 MiB and 2,000 rows in total):
+
+```json
+{"answers": [{"tool": "t3_thread_read", "args": {"threadId": "..."}, "observedAt": "2026-01-02T12:00:00Z", "result": {"thread": {}}}]}
+```
+
+- `observedAt` is the UTC time directly before the read. An answer counts for 120 seconds. One `observedAt` beside
+  `answers` is allowed for a batch and must be the time before its **first** read.
+- A raw answer without a time can only show that a Worker is busy. Otherwise it gives `unverified_capture_time`.
+- `t3_thread_list` pages can only show work too. An idle row proves nothing.
+- The thread, project, worktree and environment must be those of the task, and the last run must be the bound run or a
+  later one. An answer that shows work prevents every finding about the Worker.
+- An input that cannot be read is in `observationErrors` and hides no other result.
+
+All process lists of one command share five seconds. `probe_budget_exhausted` marks a run without a look at its
+processes. `group board --group "$GROUP_ID" --task "$TASK_ID" --json` probes that task first.
+
+**Relay.** In the listing form of `group reconcile` an actionable item has a `notification` for `group notify`. Its ID
+follows the state that the recovery depends on. So a repeated scan is an idempotent replay, and a new way to recover is
+a new message.
+
+**Recovery.** Read the Worker again and repeat the scan directly before any action. A request that is bound and
+unreported gets no `prepare`, no transport retry, no `consume` of a run that did not complete and no invented success.
+
+| Situation | Action |
+|---|---|
+| The bound run is completed and idle, and its result is verified | the normal `consume` |
+| A receipt of a later or human-direct turn exists | `group reconcile --receipt-id`, with `reconcile.confirm` if it asks for it |
+| The Worker is available and its work is finished but not reported | With the authorization of the Coordinator, the same Worker publishes on the same request with `result --human-direct --op-key <key> --deliver`. Then `group reconcile --receipt-id`. |
+| The Worker is available without finished work, the usual case after a restart | Settle the recorded test-gate run first. Then the Coordinator decides: resume the open request on the **same** Worker thread, reported as in the row above, or settle the task. |
+| The Worker is gone and left no report | The Coordinator decides about a resolution or the settlement. |
+| `test_gate_run_stale`, or a termination with `group_ended_settle` | `abort-run --cwd <worktree> --run-id <gateRunId>` from the managed host of that worktree |
+| A run with `owned-live-killable` or `owned_live_killable` | Inspect `t3-test-gate.py status` and the Worker. Only with an explicit authorization, and after a new check of the run and the checkout: the same command with `--kill`. |
+| `unknown-inspect`, `unknown_inspect` or a probe error | Inspect and scan again. There is no abort command. |
+| `test_gate_lock_holder_stalled` | Inspect CoreSimulator, DTServiceHub and the repository of the holder. Never end the holder and never bypass the lock. |
 
 ## Rotation of the lead
 

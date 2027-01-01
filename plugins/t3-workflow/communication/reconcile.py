@@ -62,11 +62,24 @@ def _is_already_consumed_event(rec, receipt_id, payload_digest, observed_run_id,
     return None, None
 
 
-def list_candidates(repo, *, group_id):
-    """Strictly read-only enumeration of unconsumed continuation/publication/result receipts."""
+def list_candidates(repo, *, group_id, thread_observations=None):
+    """Strictly read-only enumeration of unconsumed continuation/publication/result receipts and of runtime diagnostics.
+
+    An actionable diagnostic has a `notification` for `group notify`. Nothing is sent or recorded here.
+    """
+    from . import drift, run_diagnostics, worker_observations
     group = find_group(repo, group_id=group_id, strict=True)
     require(group is not None, "unknown project group")
-    return candidates_of(repo, group)
+    scan = run_diagnostics.Scan(worker_observations.load(thread_observations))
+    found = drift.compute_group_drift(repo, group, scan=scan)["taskDrifts"]
+    diagnostics = [item for _, result in sorted(found.items()) for item in result["drifts"]
+                   if item["code"] in run_diagnostics.CODES]
+    notices = [run_diagnostics.notification(group, item) for item in diagnostics]
+    errors = scan.evidence.unattached_errors()
+    return {**candidates_of(repo, group),
+            "diagnostics": [{**item, "notification": notice} if notice else item
+                            for item, notice in zip(diagnostics, notices)],
+            **({"observationErrors": errors} if errors else {})}
 
 
 def _published_state(worktree):
@@ -79,7 +92,7 @@ def _published_state(worktree):
 
 
 def candidates_of(repo, group, *, flows=None):
-    """`list_candidates` for a group record that the caller has read, also under its lock.
+    """The receipts of `list_candidates` for a group record that the caller has read, also under its lock.
 
     `flows` holds the flow records that the caller has read already. Without it each one is read here.
     A worktree is probed only for a publication that nothing else settles.
