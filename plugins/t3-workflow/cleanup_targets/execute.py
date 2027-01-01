@@ -251,26 +251,29 @@ class _Run:
     def _examine(self, target):
         """(findings and observed commits, how much of the checkout is left, destination, observation of origin).
 
-        Phase 1 runs potentially slow local checks (resources, workflow state, process wait) first.
+        Phase 1 runs potentially slow local prerequisite checks (including process-exit wait) first so waiting
+        for a lingering process does not age out the live origin/Coordinator observation wave.
         Phase 2 then executes one concurrent observation wave (origin + entry threads + per-read-stamped
-        Coordinators) and verifies per-observation freshness directly before returning to _attempt.
+        Coordinators), revalidates local prerequisites (resources, workflow state, and active processes)
+        against the fresh checkout state, and verifies per-observation freshness directly before returning to _attempt.
         """
         deadline, attempted = time.monotonic() + self.entry.wait_seconds, "acknowledged" in self._row(WORKTREE)
-        while True:
-            # Phase 1: run potentially slow local prerequisite checks before the final live wave.
-            local_found = Findings()
+        for _cycle in range(FRESH_WAVES + 1):
+            # Phase 1: wait out any lingering process before starting the final live wave.
+            pre_found = Findings()
             pre_repo, pre_state = local.Repository.load(self.main), self._tree()
             if pre_state == PARTIAL and not attempted:
                 pre_state = PRESENT
             if pre_state != GONE:
-                guard(local_found, lambda: self._resources(local_found, pre_repo.common))
+                guard(pre_found, lambda: self._resources(pre_found, pre_repo.common))
             if pre_state == PRESENT:
-                guard(local_found, lambda: self._workflow(local_found, pre_repo))
-                if not local_found.of(target) and self._is_free(local_found, deadline) is None:
+                guard(pre_found, lambda: self._workflow(pre_found, pre_repo))
+                if not pre_found.of(target) and self._is_free(pre_found, deadline) is None:
                     # A process exited after waiting; re-verify slow local checks before the final wave.
                     continue
 
-            # Phase 2: concurrent final wave + cheap final validation directly before mutation.
+            # Phase 2: concurrent final wave + fresh local-prerequisite revalidation directly before mutation.
+            recheck = False
             for _wave in range(FRESH_WAVES):
                 destination, origin, t_probe, threads, answers, coord_times = self._observe_wave(
                     self._tree() != GONE)
@@ -288,14 +291,19 @@ class _Run:
                 guard(found, lambda: self.entry.prove(found, threads))
                 if state != GONE:
                     guard(found, lambda: self._owner(found))
-                found.extend(local_found)
+                    guard(found, lambda: self._resources(found, repository.common))
                 if state == PRESENT:
+                    guard(found, lambda: self._workflow(found, repository))
                     guard(found, lambda: self._used_by_threads(found, threads))
                 elif state == GONE and not attempted:
                     self.entry.prove_absence(found)
                 if self.record["entry"] == journal.STANDALONE and not self.record.get("auditedAt"):
                     # The claim lets a state pass that contradicts the end of the cleanup, and it can change since then.
                     found.add("cleanup_unfinished", "no audit of this operation proves the end of the task cleanup")
+                if state == PRESENT and not found.of(target) and self._is_free(found, deadline) is None:
+                    # A process entered during the wave and exited after waiting; start a fresh cycle.
+                    recheck = True
+                    break
                 if found.of(target):
                     return result, state, destination, origin
                 eval_now = time.monotonic()
@@ -304,7 +312,9 @@ class _Run:
                     eval_now - ts > FRESH_SECONDS for name, ts in coord_times.items() if name in answers)
                 if not probe_aged and not coord_aged:
                     return result, state, destination, origin
-            raise _Aged()
+            if not recheck:
+                raise _Aged()
+        raise _Aged()
 
     def _used_by_threads(self, found, threads):
         names = usage.threads(self.path, {name: self.facts.threads[name] for name in self.facts.active

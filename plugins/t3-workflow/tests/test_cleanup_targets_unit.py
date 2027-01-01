@@ -1544,7 +1544,8 @@ class Coordinators(ExecutorFixture):
 
         with (patch.object(ct_execute, "FRESH_SECONDS", 0.4),
               patch.object(remote, "observe", steady_probe),
-              patch.object(observe, "live_thread", steady_thread)):
+              patch.object(observe, "live_thread", steady_thread),
+              patch.object(usage, "processes", return_value=[])):
             rows = self.outcome(self.execute(name, directory))
         self.assertEqual(rows[0], DONE)
         self.assertFalse(self.left()[0])
@@ -1573,6 +1574,50 @@ class Coordinators(ExecutorFixture):
         second = self.execute(name, directory)
         self.assertEqual(self.outcome(second)[0], DONE)
         self.assertFalse(self.left()[0])
+
+    def test_local_prerequisites_revalidated_after_observation_wave(self):
+        """C19: resources, workflow state, and active processes opening during remote.observe veto deletion."""
+        for label, expected in (
+                ("resource-opens-during-observe", "resource_open"),
+                ("workflow-resumes-during-observe", "cleanup_unfinished"),
+                ("process-enters-during-observe", "worktree_in_use")):
+            with self.subTest(label):
+                self.setUp()
+                name = self.operation()
+                directory = self.usable(name)
+                real_observe = remote.observe
+                real_resources = local.registered_resources
+                real_workflow = gitfacts.workflow_state
+                real_processes = usage.processes
+                triggered = []
+
+                def trigger_on_observe(*args, **kwargs):
+                    triggered.append(True)
+                    return real_observe(*args, **kwargs)
+
+                def resources_check(*args, **kwargs):
+                    if label == "resource-opens-during-observe" and triggered:
+                        return ["port 3000"]
+                    return real_resources(*args, **kwargs)
+
+                def workflow_check(*args, **kwargs):
+                    if label == "workflow-resumes-during-observe" and triggered:
+                        return {"stage": "stage2-implementing",
+                                "ownership": {kind: [] for kind in gitfacts.OWNED_KINDS}}
+                    return real_workflow(*args, **kwargs)
+
+                def processes_check(*args, **kwargs):
+                    if label == "process-enters-during-observe" and triggered:
+                        return ["99999 sh"]
+                    return real_processes(*args, **kwargs)
+
+                with (patch.object(remote, "observe", trigger_on_observe),
+                      patch.object(local, "registered_resources", resources_check),
+                      patch.object(gitfacts, "workflow_state", workflow_check),
+                      patch.object(usage, "processes", processes_check)):
+                    rows = self.outcome(self.execute(name, directory))
+                self.assertEqual(rows, [("retained", expected)] * 3)
+                self.assertEqual(self.left(), [True] * 3)
 
     def test_a_group_that_starts_after_the_evidence(self):
         """The run has read its evidence and the Coordinators before the group is there."""
