@@ -106,7 +106,7 @@ if [ "$MODE" != uninstall ]; then
            cleanup_targets/{__init__,choice,claims,commands,eligibility,entries,execute,facts,journal,mutations,observe,planning,prompts,reasons,remote,store,usage}.py \
            retirement/{__init__,admission,direct,evidence,execute,facts,gitfacts,ledger,listings,messages,phases,plan,preflight,scope,settled,targets}.py \
            recommendations/{__init__,cache,evidence,panel}.py \
-           policy/{__init__,preferences,cleanup_preferences,routing,dispatch,shadow,standard,push_guard,test_gate,test_scope,tdd,invocation_error,heavy_build,build_evidence,process_identity,stale_run,pause_fence,stop_debt,stop_guard,hook_installer}.py \
+           policy/{__init__,preferences,cleanup_preferences,routing,dispatch,shadow,standard,push_guard,test_gate,test_scope,tdd,invocation_error,heavy_build,build_evidence,process_identity,stale_run,run_watch,pause_fence,stop_debt,stop_guard,hook_installer}.py \
            communication/{__init__,contracts,delivery,state,cards,store,evidence,group_outbox,group_store,groups,group_receipts,group_commands,group_cli,cleanup_admission,cleanup_correction,human_evidence,continuation,reconcile,settlement,transport,drift,kenotex_signal,watchdog,host_response,lead_evidence,lead_followup,lead_rotate,lead_turns}.py \
            buildoutputs/{__init__,audit,audit_text,cli,detect,discovery,observe,paths,reconcile,register,scan,shell}.py \
            wip/{__init__,allocator,cli,delivery,evidence,flow,marked,origins,projection,recovery,repair,storage}.py \

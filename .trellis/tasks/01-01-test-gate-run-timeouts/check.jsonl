@@ -1,0 +1,6 @@
+{"file": "plugins/t3-workflow/tests/test_test_gate.py", "reason": "Verify backward compatibility for existing managed and unmanaged t3-test-gate.py run callers, status, and failure diagnosis"}
+{"file": "plugins/t3-workflow/tests/test_stale_run_unit.py", "reason": "Verify test_validator_and_schema_have_the_same_keys parity and marked-claim cancellation/recovery invariants"}
+{"file": "plugins/t3-workflow/tests/test_stale_run.py", "reason": "Verify process-group termination, background pipe descendants, and legacy state compatibility"}
+{"file": "plugins/t3-workflow/tests/test_heavy_build_unit.py", "reason": "Verify DEFAULT_POLICY and test-policy.schema.json key parity"}
+{"file": "plugins/t3-workflow/scripts/test-t3-workflow-state.sh", "reason": "Verify Perl validator bounds, closed schema checks, and check-reset refusal for activeRun"}
+{"file": "plugins/t3-cr-loop/scripts/test-t3-cr-state.sh", "reason": "Verify CR final-gate verification compatibility with finalized timeout diagnoses and cleared activeRun"}

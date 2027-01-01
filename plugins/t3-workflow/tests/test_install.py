@@ -97,7 +97,7 @@ class Installation(unittest.TestCase):
     def test_missing_runtime_resource_fails_check(self):
         # Whole packages, so a module added later cannot be left out of the installer list.
         packages = [("t3-workflow", str(p.relative_to(PLUGINS / "t3-workflow")))
-                    for pattern in ("standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py",
+                    for pattern in ("policy/*.py", "standing/*.py", "autonomous_audit/*.py", "autonomous_audit/web/*", "webpanel/*.py",
                                     "sidebar/*.py", "retirement/*.py", "inquiry/*.py", "kerrigan/*.py", "buildoutputs/*.py",
                                     "visualgate/*.py", "nativebridge/*.py", "wip/*.py", "autonomous/*.py", "cleanup_targets/*.py")
                     for p in sorted((PLUGINS / "t3-workflow").glob(pattern))]
@@ -105,10 +105,8 @@ class Installation(unittest.TestCase):
         packages += [("t3-workflow", "scripts/t3-peer-inquiry.py"), ("t3-workflow", "references/peer-inquiry.md"),
                      ("t3-workflow", "scripts/t3-kerrigan.py"), ("t3-workflow", "references/kerrigan.md"),
                      ("t3-workflow", "scripts/t3-native-bridge.py"), ("t3-workflow", "references/native-ui-bridge.md")]
-        packages += [("t3-workflow", f) for f in ("scripts/t3-visual-gate.py", "policy/push_guard.py", "references/visual-gate.md",
+        packages += [("t3-workflow", f) for f in ("scripts/t3-visual-gate.py", "references/visual-gate.md",
                                                   "references/visual-judge.schema.json")]
-        packages += [("t3-workflow", f"policy/{name}.py") for name in (
-            "heavy_build", "build_evidence", "process_identity", "stale_run", "pause_fence")]
         for name, file in (
             *packages,
             ("t3-workflow", "scripts/t3-sidebar.py"),

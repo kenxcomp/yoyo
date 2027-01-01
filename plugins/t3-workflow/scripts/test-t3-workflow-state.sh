@@ -360,6 +360,78 @@ expect "Chinese taskBranch exact in show --summary" "功能分支" "$(kv TASK_BR
 
 cd "$WT1" || exit 2
 
+# --- 7b. Timeouts of test-gate runs: closed schema, exact integer limits and the reset of an active run ---
+# try_gate <label> <expected exit> <python statements that change the gate `tg`>
+try_gate() {
+  local json rev code
+  json=$(bash "$WF_STATE" show | python3 -c '
+import json, sys
+tg = json.load(sys.stdin)["testGate"]
+SAFE, SHA = 2**53 - 1, "a" * 40
+LIMITS = dict(quietTimeoutSeconds=0, wallTimeoutSeconds=86400, quietSource="cli", wallSource="user-project")
+SEEN = dict(elapsedMs=SAFE, quietMs=0, lockWaitProtectedMs=SAFE, activityAtTrigger="lock-wait",
+            progressAfterLastLockWait=True, triggeredAt="t")
+GUARD = dict(lastLockWaitAt="t", lockWaitedSeconds=SAFE, lastHolderStalledAt="t", holderStalledCount=SAFE,
+             lastHolderStalledPid=SAFE)
+termination = dict(SEEN, status="stalled", phase="terminating", evidenceKind="build", planningBaseline=False,
+                   members=[dict(pid=SAFE, start="s")] * 64)
+watch = dict(LIMITS, **GUARD, activity="running", lockWaitProtectedMs=SAFE, progressAfterLastLockWait=False,
+             executionStartedAt="t", lastOutputAt="t", lastProgressAt="t", lockWaitExpiresAt="t", termination=termination)
+run = dict(runId="r", pid=1, pgid=2, headSha=SHA, treeHash=SHA, tier="task-full", suiteKey="k", commandHash="k",
+           commandSummary="x", startedAt="t", watch=watch)
+row = dict(SEEN, runId="r", headSha=SHA, treeHash=SHA, commandSummary="x", timeoutStatus="timed_out",
+           groupOutcome="ended", planningBaseline=True, endedAt="t", lastHolderStalledPid=1, holderStalledCount=0)
+timeout = dict(LIMITS, **SEEN, **GUARD, groupOutcome="killed")
+pending = dict(headSha=SHA, tier="task-full", commandHash="k", commandSummary="x", exitCode=124, durationMs=1, failedAt="t",
+               diagnosisRequired=True, timeoutStatus="stalled", timeout=timeout)
+history = dict(headSha=SHA, tier="task-full", commandHash="k", exitCode=124, durationMs=1, failedAt="t",
+               causeCategory="flaky-or-env", summary="x", preventionHint="x", diagnosedAt="t", timeoutStatus="stalled",
+               timeout=timeout)
+exec(sys.argv[1])
+print(json.dumps(tg))' "$3")
+  rev=$(printf '%s' "$json" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("revision", 0))')
+  bash "$WF_STATE" update-test-gate --expected-revision "$rev" --json "$json" >/dev/null 2>"$TMP/gate.err"
+  code=$?
+  expect "testGate $1 ($(head -n 1 "$TMP/gate.err"))" "$2" "$code"
+}
+while IFS='|' read -r label code change; do
+  try_gate "$label" "$code" "$change"
+done <<'GATES'
+watch above the safe integer range|2|watch["holderStalledCount"] = SAFE + 1; tg["activeRun"] = run
+17 digits|2|watch["lockWaitedSeconds"] = 10**16; tg["activeRun"] = run
+holder pid zero|2|watch["lastHolderStalledPid"] = 0; tg["activeRun"] = run
+negative duration|2|termination["quietMs"] = -1; tg["activeRun"] = run
+member pid above the range|2|termination["members"] = [dict(pid=SAFE + 1, start="s")]; tg["activeRun"] = run
+65 members|2|termination["members"] += [dict(pid=1, start="s")]; tg["activeRun"] = run
+limit above a day|2|watch["wallTimeoutSeconds"] = 86401; tg["activeRun"] = run
+text as a flag|2|watch["progressAfterLastLockWait"] = "true"; tg["activeRun"] = run
+unknown source|2|watch["quietSource"] = "policy"; tg["activeRun"] = run
+unknown phase|2|termination["phase"] = "ended"; tg["activeRun"] = run
+unknown key of watch|2|watch["extra"] = 1; tg["activeRun"] = run
+unknown key of termination|2|termination["extra"] = 1; tg["activeRun"] = run
+missing key of termination|2|del termination["members"]; tg["activeRun"] = run
+unknown key of a diagnosis timeout|2|timeout["phase"] = "x"; tg["pendingFailureDiagnosis"] = pending
+missing outcome of a history timeout|2|del timeout["groupOutcome"]; tg["failureHistory"] = [history]
+unknown timeout status|2|pending["timeoutStatus"] = "late"; tg["pendingFailureDiagnosis"] = pending
+21 timed out runs|2|tg["timedOutRuns"] = [dict(row, runId=str(n)) for n in range(21)]
+repeated timed out run|2|tg["timedOutRuns"] = [row, row]
+incomplete as a final outcome|2|tg["timedOutRuns"] = [dict(row, groupOutcome="incomplete")]
+20 timed out runs, a diagnosis and its history|0|tg["timedOutRuns"] = [dict(row, runId=str(n)) for n in range(20)]; tg["pendingFailureDiagnosis"] = pending; tg["failureHistory"] = [history]
+back without them|0|del tg["timedOutRuns"]; tg["pendingFailureDiagnosis"] = None; tg["failureHistory"] = []
+active run without a watch|0|del run["watch"]; tg["activeRun"] = run
+active run at the limits|0|tg["activeRun"] = run
+GATES
+
+out_rst=$(bash "$WF_STATE" reset --confirm 2>&1)
+expect "reset refuses a run that is not settled" "2" "$?"
+case "$out_rst" in *"abort-run --kill"*) ok ;; *) bad "the refusal names no way out: $out_rst" ;; esac
+[ -f "$SF1" ] && ok || bad "a refused reset removed the state"
+cp "$SF1" "$TMP/active.json"
+ARCH=$(bash "$WF_STATE" reset --confirm --force | kv ARCHIVED)
+[ -n "$ARCH" ] && [ ! -e "$SF1" ] && grep -q '"termination"' "$ARCH" && ok || bad "reset --force did not archive the active run"
+cp "$TMP/active.json" "$SF1"
+try_gate "without the active run" "0" 'tg["activeRun"] = None'
+
 # Reset archives cleanly
 out_rst=$(bash "$WF_STATE" reset --confirm)
 expect "reset --confirm succeeds once all delegates terminal" "0" "$?"

@@ -15,6 +15,7 @@ import shlex
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from uuid import uuid4
 
@@ -45,6 +46,8 @@ DEFAULT_POLICY = {
     "allowRepoWideInFinalGate": False,
     "allowWholeTargetInFocused": False,
     "strictUnknownScripts": False,
+    "quietTimeoutSeconds": 600,
+    "wallTimeoutSeconds": 1800,
     "focusedPatterns": [],
     "taskFullPatterns": [],
     "repoWidePatterns": [],
@@ -55,6 +58,7 @@ DEFAULT_POLICY = {
 }
 PATTERN_LISTS = ("focusedPatterns", "taskFullPatterns", "repoWidePatterns", "heavyBuildPatterns", "releaseBuildPatterns",
                  "allowCommands")
+TIMEOUT_KEYS = ("quietTimeoutSeconds", "wallTimeoutSeconds")
 
 TRANSPARENT_WRAPPERS = frozenset({"time", "nohup", "command", "exec", "setsid", "xcrun"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
@@ -208,6 +212,9 @@ def validate_policy(data):
     for key in ("allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
         if key in data:
             require(type(data[key]) is bool, f"{key} must be boolean")
+    for key in TIMEOUT_KEYS:
+        if key in data:
+            require(type(data[key]) is int and 0 <= data[key] <= 86400, f"{key} must be integer 0..86400")
     for key in PATTERN_LISTS:
         if key in data:
             _check_regex_list(data[key], key)
@@ -266,7 +273,8 @@ def _read_git_pinned_policy(repo_root, rev):
 
 def _merge_policy(base, layer):
     out = dict(base)
-    for k in ("maxFocusedTargets", "allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts"):
+    for k in ("maxFocusedTargets", "allowRepoWideInFinalGate", "allowWholeTargetInFocused", "strictUnknownScripts",
+              *TIMEOUT_KEYS):
         if k in layer:
             out[k] = layer[k]
     for k in PATTERN_LISTS:
@@ -285,16 +293,13 @@ def user_policy_path():
     return Path(override).expanduser() if override else Path.home() / ".config/t3-workflow/test-policy.json"
 
 
-def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=None):
-    """Load merged test-gate policy.
+def _policy_layers(repo_root, project_id, governed, base_sha):
+    """Every layer that applies as (source category, place, document), the strongest last. Nothing is validated yet.
 
     When governed=True, ONLY reads repo .t3-test-policy.json pinned at base_sha (expectedBaseSha).
     If base_sha has no policy file or is unset, never falls back to task-branch HEAD or working tree
     so a governed task cannot weaken its own enforcement. User-level config remains authoritative.
     """
-    merged = json.loads(json.dumps(DEFAULT_POLICY))
-    sources = []
-
     user_file = user_policy_path()
     user_data = None
     try:
@@ -305,20 +310,9 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
     if isinstance(user_data, dict):
         if "default" in user_data or "projects" in user_data:
             if isinstance(user_data.get("default"), dict):
-                layer = dict(user_data["default"], v=user_data.get("v", 1))
-                try:
-                    validate_policy(layer)
-                    merged = _merge_policy(merged, layer)
-                    sources.append(str(user_file) + "#default")
-                except ValueError:
-                    pass
+                yield "user-default", f"{user_file}#default", dict(user_data["default"], v=user_data.get("v", 1))
         else:
-            try:
-                validate_policy(user_data)
-                merged = _merge_policy(merged, user_data)
-                sources.append(str(user_file))
-            except ValueError:
-                pass
+            yield "user-default", str(user_file), user_data
 
     if repo_root is not None:
         proj_data = None
@@ -338,12 +332,7 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
                 proj_data = None
 
         if isinstance(proj_data, dict):
-            try:
-                validate_policy(proj_data)
-                merged = _merge_policy(merged, proj_data)
-                sources.append(proj_src)
-            except ValueError:
-                pass
+            yield "repository", proj_src, proj_data
 
     if isinstance(user_data, dict) and isinstance(user_data.get("projects"), dict):
         projects = user_data["projects"]
@@ -354,16 +343,47 @@ def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=Non
             keys.append(Path(repo_root).name)
         for key in keys:
             if key in projects and isinstance(projects[key], dict):
-                layer = dict(projects[key], v=user_data.get("v", 1))
-                try:
-                    validate_policy(layer)
-                    merged = _merge_policy(merged, layer)
-                    sources.append(f"{user_file}#projects.{key}")
-                except ValueError:
-                    pass
+                yield "user-project", f"{user_file}#projects.{key}", dict(projects[key], v=user_data.get("v", 1))
                 break
 
+
+def load_policy(repo_root=None, project_id=None, *, governed=False, base_sha=None):
+    """Load the merged test-gate policy and the places of its layers. An invalid layer is left out as a whole."""
+    merged = json.loads(json.dumps(DEFAULT_POLICY))
+    sources = []
+    for _, place, layer in _policy_layers(repo_root, project_id, governed, base_sha):
+        try:
+            validate_policy(layer)
+        except ValueError:
+            continue
+        merged = _merge_policy(merged, layer)
+        sources.append(place)
     return merged, sources
+
+
+def resolve_run_limits(cwd, ctx, *, quiet=None, wall=None):
+    """The timeouts of one `run`. `ctx` is its governing context, or None for the policy of the worktree at `cwd`.
+
+    An invalid timeout in a layer that applies is an error, also when another source wins. Any other invalid layer is
+    left out as in `load_policy`."""
+    from policy import run_watch
+    if ctx:
+        root, project = ctx["info"]["worktreeRoot"], ctx["projectId"]
+        base_sha = (ctx["state"].get("taskMeta") or {}).get("expectedBaseSha") or None
+    else:
+        info = _git_info(Path(cwd).expanduser())
+        root, base_sha = info and info["worktreeRoot"], None
+        project = project_key(root) if root else None
+    layers = [run_watch.Layer(run_watch.DEFAULT, "the built-in policy", DEFAULT_POLICY)]
+    for source, place, document in _policy_layers(root, project, bool(ctx), base_sha):
+        timeouts = {key: document[key] for key in TIMEOUT_KEYS if key in document}
+        run_watch.resolve_limits([*layers, run_watch.Layer(source, place, timeouts)], environ={})
+        try:
+            validate_policy(document)
+        except ValueError:
+            continue
+        layers.append(run_watch.Layer(source, place, timeouts))
+    return run_watch.resolve_limits(layers, quiet=quiet, wall=wall)
 
 
 # --------------------------------------------------------- Shell & Classifier ----
@@ -3322,7 +3342,7 @@ def grant_override(cwd, *, reason, allow_repo_wide=False, allow_planning_baselin
 
 
 def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expected_stage=None,
-                     evidence_kind=VERIFICATION, system=None, checkpoint=None):
+                     evidence_kind=VERIFICATION, system=None, checkpoint=None, watch=None):
     """Internal atomic activeRun claim under flock. A live run of this HEAD refuses, one of another HEAD is ended first."""
     from policy import process_identity, stale_run
     require(tier in TIERS, "invalid run tier")
@@ -3374,6 +3394,8 @@ def claim_active_run(cwd, *, command, tier, suite_key, pid=None, pgid=0, expecte
         }
         if "issuedRevision" in lease:
             tg["activeRun"]["issuedRevision"] = lease["issuedRevision"]
+        if watch:
+            tg["activeRun"]["watch"] = watch
         return {"claimed": True, "runId": run_id, "pid": owner_pid, "pgid": owner_pgid, "headSha": head, "treeHash": tree_hash, "suiteKey": suite_key}
 
     return _admit(cwd, _apply, system=system, checkpoint=checkpoint)
@@ -3406,7 +3428,8 @@ def release_unstarted_run(cwd, *, run_id):
     """Remove the claim of a run whose command never started. The lease and its count stay."""
     def _apply(ctx, tg):
         ar = tg.get("activeRun")
-        if not isinstance(ar, dict) or ar.get("runId") != run_id or ar.get("cancel"):
+        if (not isinstance(ar, dict) or ar.get("runId") != run_id or ar.get("cancel")
+                or (ar.get("watch") or {}).get("termination")):
             return Unchanged(None)
         tg["activeRun"] = None
         return None
@@ -3425,6 +3448,12 @@ def _unverified_run(ar, reason):
         f"ended, so nothing was signalled: {reason}. Inspect it with: ps -A -o pid,ppid,pgid,uid,lstart,command | "
         f"awk '$1=={pid} || $3=={pgid}'. End what is left of it yourself, then repeat abort-run without --kill"
     )
+
+
+def _process_alive(ar):
+    return ValueError(
+        f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={ar['pid']}, pgid={ar['pgid']}) is still running; "
+        "wait for exit or pass --kill")
 
 
 def abort_active_run(cwd, *, run_id=None, kill_alive=False, seconds=None, system=None, checkpoint=None):
@@ -3446,27 +3475,61 @@ def _abort(gate, run_id, kill_alive):
     require(isinstance(ar, dict), "no activeRun to abort")
     require(not run_id or ar.get("runId") == run_id, "activeRun runId mismatch")
     result = {"aborted": True, "runId": ar["runId"]}
-    seen = gate.observe(ar)
-    if seen.status == process_identity.OWNED_LIVE and not kill_alive:
-        raise ValueError(
-            f"ACTIVE_RUN_PROCESS_ALIVE: activeRun {ar['runId']} (pid={ar['pid']}, pgid={ar['pgid']}) is still running; "
-            "wait for exit or pass --kill"
-        )
-    if seen.status == process_identity.UNKNOWN and not (kill_alive and seen.is_pending or ar.get("cancel") and seen.group_ended):
-        raise _unverified_run(ar, seen.reason)
-    if seen.status != process_identity.PROVEN_GONE or ar.get("cancel"):
-        ended = stale_run.cancel_run(gate.worktree, ar["runId"], stale_run.OPERATOR_ABORT, start=tg,
-                                     seconds=gate.remaining(), system=gate.system, checkpoint=gate.checkpoint)
+
+    def _end(run):
+        """End or settle the run, and tell the caller why that was not possible."""
+        ended = stale_run.cancel_run(gate.worktree, run["runId"], stale_run.OPERATOR_ABORT, start=tg,
+                                     seconds=gate.remaining(), system=gate.system, checkpoint=gate.checkpoint,
+                                     allow_signal=bool(kill_alive))
+        if ended["status"] == stale_run.ALIVE:
+            raise _process_alive(run)
         if ended["status"] == stale_run.RETAINED:
-            raise _unverified_run(ar, ended["reason"])
+            raise _unverified_run(run, ended["reason"])
         if ended["status"] == stale_run.INCOMPLETE:
             raise stale_run.Expired(ended["reason"])
         if ended["status"] == stale_run.SETTLED:
             result["settledDuringAbort"] = True
 
+    def _is_timed_out(run):
+        return stale_run.has_termination_marker(run) and not run.get("cancel")
+
+    if _is_timed_out(ar):
+        # Its group needs no proof when it has ended, and its timeout is recorded instead of a cancellation.
+        _end(ar)
+        gate.write(_finish_abort(ar, lease), "abort-try")
+        return result
+    seen = gate.observe(ar)
+    if seen.status == process_identity.OWNED_LIVE and not kill_alive:
+        raise _process_alive(ar)
+    if seen.status == process_identity.UNKNOWN and not (kill_alive and seen.is_pending or ar.get("cancel") and seen.group_ended):
+        raise _unverified_run(ar, seen.reason)
+    if seen.status != process_identity.PROVEN_GONE or ar.get("cancel"):
+        _end(ar)
+
+    saw_marker = False
+
+    def _finish(stored):
+        nonlocal saw_marker
+        current = stored.get("activeRun")
+        saw_marker = isinstance(current, dict) and current.get("runId") == ar["runId"] and _is_timed_out(current)
+        # A timeout has won since the first look. Nothing is written over it, not even the revision.
+        return None if saw_marker else _finish_abort(ar, lease)(stored)
+
+    gate.write(_finish, "abort-try")
+    if saw_marker:
+        _end(ar)
+        gate.write(_finish_abort(ar, lease), "abort-try")
+    return result
+
+
+def _finish_abort(ar, lease):
+    """The last write of an abort: clear a run without an intent and revoke the lease that the abort has found."""
+    from policy import stale_run
+
     def _finish(stored):
         current, changed = stored.get("activeRun"), False
-        if isinstance(current, dict) and current.get("runId") == ar["runId"] and not current.get("cancel"):
+        if (isinstance(current, dict) and current.get("runId") == ar["runId"] and not current.get("cancel")
+                and not stale_run.has_termination_marker(current)):
             stored["activeRun"] = None
             changed = True
         # A lease from after the start of this abort belongs to another decision and stays.
@@ -3475,8 +3538,276 @@ def _abort(gate, run_id, kill_alive):
             changed = True
         return True if changed else None
 
-    gate.write(_finish, "abort-try")
-    return result
+    return _finish
+
+
+# ---- timeouts ----
+WATCH_SECONDS, WATCH_URGENT_SECONDS = 15.0, 1.0
+WATCH_WRITE_SECONDS = 2.0
+TIMEOUT_WRITE_SECONDS = 3.0
+TIMED_OUT_HISTORY = 20
+TIMEOUT_DETAILS = ("lastLockWaitAt", "lockWaitedSeconds", "lastHolderStalledAt", "holderStalledCount",
+                   "lastHolderStalledPid")
+# What a storage call of the supervisor can raise. None of it may stop the end of the group or the exit.
+STORAGE_PROBLEMS = (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError)
+
+# How a timeout has ended the group of a run. `termination` and `watch` are the frozen facts, `has_marker` tells whether
+# they were stored before the first signal. `is_cancelled` leaves everything to a cancellation that came first.
+# `processes` is None without a readable list.
+TimeoutEnd = namedtuple("TimeoutEnd", "termination watch group_ended outcome signals processes has_marker is_cancelled")
+
+
+def record_timeout(tg, run, outcome, output_evidence_digest=None):
+    """Close a run with a termination marker in `tg`. The caller has proven that its group has ended.
+
+    `outcome` tells how it ended. Without the collected output, the optional digest is left out."""
+    from policy import stale_run
+    watch = run["watch"]
+    termination = watch["termination"]
+    if stale_run.owns_lease(run, tg.get("lease")) or not tg.get("lease"):
+        stale_run.drop_lease(tg)
+    tg["activeRun"] = None
+    shared = {key: termination[key] for key in ("activityAtTrigger", "progressAfterLastLockWait", "elapsedMs", "quietMs",
+                                                "lockWaitProtectedMs", "triggeredAt")}
+    row = {**{key: run[key] for key in ("runId", "headSha", "treeHash", "commandSummary")}, **shared,
+           "timeoutStatus": termination["status"], "groupOutcome": outcome,
+           "planningBaseline": termination["planningBaseline"], "endedAt": now_utc(),
+           **{key: watch[key] for key in ("lastHolderStalledPid", "holderStalledCount") if key in watch}}
+    earlier = [item for item in tg.get("timedOutRuns") or [] if item["runId"] != run["runId"]]
+    tg["timedOutRuns"] = [*earlier, row][-TIMED_OUT_HISTORY:]
+    if termination["planningBaseline"]:
+        return
+    pending = {
+        "headSha": run["headSha"],
+        "tier": run["tier"] if run["tier"] in ("task-full", "repo-wide") else "task-full",
+        "actualTier": run["tier"],
+        "gateRevision": int(tg.get("revision", 0)) + 1,
+        "runId": run["runId"],
+        "spawnFailureKind": None,
+        "commandHash": run["suiteKey"],
+        "commandSummary": run["commandSummary"],
+        "exitCode": invocation_error.TIMEOUT_EXIT_CODE,
+        "durationMs": termination["elapsedMs"],
+        "failedAt": now_utc(),
+        "diagnosisRequired": True,
+        "evidenceKind": termination["evidenceKind"],
+        # The command ran until the limit, so a wrong invocation is never the cause.
+        "preExecUsageRejected": False,
+        "timeoutStatus": termination["status"],
+        "timeout": {**{key: watch[key] for key in (*TIMEOUT_KEYS, "quietSource", "wallSource")}, **shared,
+                    "groupOutcome": outcome, **{key: watch[key] for key in TIMEOUT_DETAILS if key in watch}},
+    }
+    if output_evidence_digest:
+        pending["outputEvidenceDigest"] = output_evidence_digest
+    tg["pendingFailureDiagnosis"] = pending
+
+
+def _has_timeout_record(tg, run_id):
+    return any(isinstance(row, dict) and row.get("runId") == run_id and row.get("timeoutStatus")
+               for row in (*(tg.get("timedOutRuns") or []), tg.get("pendingFailureDiagnosis"),
+                           *(tg.get("failureHistory") or [])))
+
+
+def _store_if_active(gate, run_id, change):
+    """Apply `change(tg, run)` to the run. Returns (answer, error) with the answer stored, cancelled, gone, marked (only
+    the termination marker is there) or None.
+
+    A write can succeed and its helper still miss the time limit, so the stored state has the last word."""
+    from policy import stale_run
+    answer = None
+
+    def _apply(tg):
+        nonlocal answer
+        run = stale_run._active(tg, run_id)
+        if stale_run._is_cancelled(tg, run_id) or run and run.get("cancel"):
+            answer = "cancelled"
+        elif run is None:
+            answer = "gone"
+        else:
+            change(tg, run)
+            answer = "stored"
+            return True
+        return None
+
+    error = None
+    try:
+        gate.write(_apply, "timeout-try")
+    except STORAGE_PROBLEMS as exc:
+        answer, error = None, str(exc) or type(exc).__name__
+        tg = gate.read()
+        run = stale_run._active(tg, run_id)
+        if tg is None:
+            # Only a readable state, or none at all, shows that the claim has disappeared.
+            path = gate.git_dir / "t3-workflow-state.json"
+            answer = None if path.exists() and _read_workflow_state_file(path) is None else "gone"
+        elif stale_run._is_cancelled(tg, run_id) or run and run.get("cancel"):
+            answer = "cancelled"
+        elif run is None:
+            answer = "gone"
+        elif stale_run.has_termination_marker(run):
+            answer = "marked"
+    return answer, error
+
+
+def watch_publisher(cwd, run_id, pgid, watch, warn, *, system=None):
+    """Publishes the activity of this run while it is the active one and nobody ends it."""
+    from policy import stale_run
+
+    def publish(snapshot):
+        def change(tg):
+            run = stale_run._active(tg, run_id)
+            if (run is None or run.get("cancel") or stale_run.has_termination_marker(run)
+                    or (run.get("pid"), run.get("pgid")) != (os.getpid(), pgid)):
+                return None
+            run["watch"] = snapshot
+            return True
+
+        try:
+            return stale_run.Gate(cwd, WATCH_WRITE_SECONDS, system).write(change, None)
+        except STORAGE_PROBLEMS:
+            return False
+
+    return WatchPublisher(watch, publish, warn)
+
+
+class WatchPublisher:
+    """Stores the changed activity now and then, beside the supervisor and never for a deadline.
+
+    `publish(snapshot)` returns True, False after a failure, or None when the run takes no more activity."""
+
+    def __init__(self, watch, publish, warn):
+        self._watch, self._publish, self._warn = watch, publish, warn
+        self._stop = threading.Event()
+        self._last, self._at, self._urgent, self._failures = None, watch.clock(), 0, 0
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        """No write begins after this. One in flight loses its CAS against the terminal write, or that one repeats."""
+        self._stop.set()
+
+    def _run(self):
+        while not self._stop.wait(0.25):
+            if not self.step():
+                return
+
+    def step(self):
+        """One look at the clock. False when nothing more is to be published."""
+        now, urgent = self._watch.clock(), self._watch.urgent
+        if self._watch.frozen:
+            return False
+        if now - self._at < (WATCH_URGENT_SECONDS if urgent > self._urgent else WATCH_SECONDS):
+            return True
+        snapshot, self._at, self._urgent = self._watch.snapshot(), now, urgent
+        if snapshot == self._last:
+            return True
+        stored = self._publish(snapshot)
+        if stored:
+            self._last, self._failures = snapshot, 0
+        elif stored is False:
+            self._failures += 1
+            if self._failures == 3:
+                self._warn("[T3_TEST_GATE_WATCH] The activity of this run cannot be stored at the moment, so status "
+                           "shows an older one. The run and its timeouts continue.\n")
+        return stored is not None
+
+
+def end_timed_out_run(launch, watch, *, cwd=None, run_id=None, evidence_kind=VERIFICATION, is_planning=False,
+                      system=None, checkpoint=None):
+    """End the group of a run that has reached a deadline and return the TimeoutEnd. Without `run_id` nothing is stored.
+
+    The marker is stored before the first signal, so a death of this process leaves a record that others can settle. A
+    locked state holds this back for a limited time only, because the command can hold a build lock of the machine."""
+    from policy import process_identity, stale_run
+    system = system or process_identity.SYSTEM
+    notify = checkpoint or (lambda name: None)
+    pgid = launch.proc.pid
+    notify("timeout")
+    run = {"pid": os.getpid(), "pgid": pgid, "startedAt": now_utc()}
+    for key, identity in (("runnerStart", system.start_identity(os.getpid())),
+                          ("groupStart", process_identity.child_group_identity(pgid, system=system))):
+        if identity:
+            run[key] = identity
+    limit = stale_run.Limit(1.0, system)
+    members = limit.observe(run).members
+    processes = system.group_rows(pgid, 1.0)
+    frozen = watch.freeze()
+    termination = {**frozen, "phase": "terminating", "evidenceKind": evidence_kind, "planningBaseline": is_planning,
+                   "members": [{"pid": pid, "start": start} for pid, start in members]}
+    snapshot = watch.snapshot()
+    answer = None
+    if run_id:
+        def mark(_, stored):
+            stored["watch"] = {**snapshot, "termination": termination}
+            if "groupStart" in stored:
+                run["groupStart"] = stored["groupStart"]
+
+        try:
+            answer, _ = _store_if_active(stale_run.Gate(cwd, TIMEOUT_WRITE_SECONDS, system, notify), run_id, mark)
+        except STORAGE_PROBLEMS:
+            pass  # The settlement tries again after the group has ended, and reports the error.
+        if answer in ("stored", "marked"):
+            notify("timeout-marked")
+    end = TimeoutEnd(termination, snapshot, False, None, [], processes, answer in ("stored", "marked"),
+                     answer == "cancelled")
+    if end.is_cancelled:
+        # The one who cancelled ends the group. If that process has died, its intent is continued here.
+        if not launch.has_ended(stale_run.CANCEL_SECONDS / 2):
+            stale_run.cancel_run(cwd, run_id, stale_run.OPERATOR_ABORT, system=system)
+        if launch.has_ended():
+            launch.wait()
+        return end
+    limit = stale_run.Limit(stale_run.CANCEL_SECONDS, system, notify)
+    sent = []
+    has_ended = False
+    try:
+        # A managed group without a proof gets no signal. An unmanaged one is at least the own child of this process.
+        seen, members = stale_run.end_group(limit, run, members, sent, own_child=None if run_id else launch.forward)
+        has_ended = seen.group_ended
+    except stale_run.Expired:
+        pass
+    if launch.has_ended():
+        launch.wait()
+        has_ended = has_ended or system.is_absent(pgid, is_group=True)
+    termination = dict(termination, members=[{"pid": pid, "start": start} for pid, start in members])
+    notify("timeout-ended")
+    return end._replace(termination=termination, group_ended=has_ended, signals=sent,
+                        outcome=stale_run.outcome_of(sent) if has_ended else "incomplete")
+
+
+def settle_timed_out_run(cwd, run_id, end, output_evidence_digest, *, system=None, checkpoint=None):
+    """Store the end of a timed out run. Returns {"stateConfirmation", "persistenceError"?} or {"cancelled": True}.
+
+    Raises RunGoneError when the claim has disappeared and nothing shows that the timeout came first."""
+    from policy import stale_run
+
+    def change(tg, run):
+        if end.group_ended:
+            run["watch"] = {**end.watch, "termination": end.termination}
+            record_timeout(tg, run, end.outcome, output_evidence_digest)
+        else:
+            run["watch"] = {**end.watch, "termination": {**end.termination, "phase": "incomplete"}}
+            if stale_run.owns_lease(run, tg.get("lease")):
+                stale_run.drop_lease(tg)
+
+    if end.is_cancelled:
+        return {"cancelled": True}
+    stored = None
+    try:
+        gate = stale_run.Gate(cwd, TIMEOUT_WRITE_SECONDS, system, checkpoint)
+        answer, error = _store_if_active(gate, run_id, change)
+        stored = gate.read()
+    except STORAGE_PROBLEMS as exc:
+        answer, error = None, str(exc) or type(exc).__name__
+    if answer == "cancelled":
+        return {"cancelled": True}
+    if answer == "stored" or _has_timeout_record(stored or {}, run_id):
+        return {"stateConfirmation": "confirmed"}
+    if answer == "gone" and not end.has_marker:
+        raise RunGoneError("the claim of this run has disappeared and no timeout of it is recorded")
+    return {"stateConfirmation": "unconfirmed", **({"persistenceError": error} if error else {})}
 
 
 def settle_active_run(
@@ -3612,7 +3943,7 @@ def record_full_failure(cwd, *, command, tier, exit_code, duration_ms):
         require(ctx["state"]["stage"] != "stage1-planning",
                 "Record planning baseline failures in the task plan, outside final verification")
         ar = tg.get("activeRun")
-        if _active_run_is_alive(ar) or ar and ar.get("cancel"):
+        if _active_run_is_alive(ar) or ar and (ar.get("cancel") or (ar.get("watch") or {}).get("termination")):
             raise ValueError(f"RUN_ALREADY_IN_PROGRESS: cannot overwrite live activeRun {ar['runId']}")
         require(
             tg.get("pendingFailureDiagnosis") is None,
@@ -3852,7 +4183,7 @@ def record_failure_cause(
             "diagnosedAt": now_utc(),
         }
         for opt_k in ("actualTier", "runId", "spawnFailureKind", "preExecUsageRejected", "outputEvidenceDigest",
-                      "evidenceKind"):
+                      "evidenceKind", "timeoutStatus", "timeout"):
             if opt_k in pending:
                 record_item[opt_k] = pending[opt_k]
         if category == "invocation-error":

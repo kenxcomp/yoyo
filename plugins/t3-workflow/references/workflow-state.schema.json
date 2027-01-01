@@ -381,6 +381,61 @@
                   }
                 }
               }
+            },
+            "watch": {
+              "type": "object",
+              "description": "Limits and last published activity of the running command.",
+              "additionalProperties": false,
+              "required": ["quietTimeoutSeconds", "wallTimeoutSeconds", "quietSource", "wallSource", "activity", "lockWaitProtectedMs", "progressAfterLastLockWait"],
+              "properties": {
+                "quietTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                "wallTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                "quietSource": { "type": "string", "enum": ["cli", "env", "user-project", "repository", "user-default", "default"] },
+                "wallSource": { "type": "string", "enum": ["cli", "env", "user-project", "repository", "user-default", "default"] },
+                "activity": { "type": "string", "enum": ["running", "lock-wait"] },
+                "lockWaitProtectedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Time in which recent lock-wait heartbeats held back the quiet timeout. Inferred, no proof of queueing." },
+                "progressAfterLastLockWait": { "type": "boolean" },
+                "executionStartedAt": { "type": "string", "minLength": 1 },
+                "lastOutputAt": { "type": "string", "minLength": 1 },
+                "lastProgressAt": { "type": "string", "minLength": 1 },
+                "lastLockWaitAt": { "type": "string", "minLength": 1 },
+                "lockWaitExpiresAt": { "type": "string", "minLength": 1 },
+                "lockWaitedSeconds": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "lastHolderStalledAt": { "type": "string", "minLength": 1 },
+                "holderStalledCount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "lastHolderStalledPid": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                "termination": {
+                  "type": "object",
+                  "description": "Written before the first signal of a timeout. Excludes cancel.",
+                  "additionalProperties": false,
+                  "required": ["status", "triggeredAt", "elapsedMs", "quietMs", "lockWaitProtectedMs", "activityAtTrigger", "progressAfterLastLockWait", "phase", "evidenceKind", "planningBaseline", "members"],
+                  "properties": {
+                    "status": { "type": "string", "enum": ["stalled", "timed_out"] },
+                    "triggeredAt": { "type": "string", "minLength": 1 },
+                    "elapsedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                    "quietMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                    "lockWaitProtectedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                    "activityAtTrigger": { "type": "string", "enum": ["running", "lock-wait"] },
+                    "progressAfterLastLockWait": { "type": "boolean" },
+                    "phase": { "type": "string", "enum": ["terminating", "incomplete"] },
+                    "evidenceKind": { "type": "string", "enum": ["build", "verification"] },
+                    "planningBaseline": { "type": "boolean" },
+                    "members": {
+                      "type": "array",
+                      "maxItems": 64,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["pid", "start"],
+                        "properties": {
+                          "pid": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                          "start": { "type": "string", "minLength": 1 }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -442,6 +497,34 @@
             }
           }
         },
+        "timedOutRuns": {
+          "type": "array",
+          "maxItems": 20,
+          "description": "The last runs that a timeout has ended, unique by runId.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["runId", "headSha", "treeHash", "commandSummary", "timeoutStatus", "activityAtTrigger", "progressAfterLastLockWait", "elapsedMs", "quietMs", "lockWaitProtectedMs", "groupOutcome", "planningBaseline", "triggeredAt", "endedAt"],
+            "properties": {
+              "runId": { "type": "string", "minLength": 1 },
+              "headSha": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+              "treeHash": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+              "commandSummary": { "type": "string" },
+              "timeoutStatus": { "type": "string", "enum": ["stalled", "timed_out"] },
+              "activityAtTrigger": { "type": "string", "enum": ["running", "lock-wait"] },
+              "progressAfterLastLockWait": { "type": "boolean" },
+              "elapsedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "quietMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "lockWaitProtectedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "groupOutcome": { "type": "string", "enum": ["terminated", "killed", "ended"] },
+              "planningBaseline": { "type": "boolean" },
+              "triggeredAt": { "type": "string", "minLength": 1 },
+              "endedAt": { "type": "string", "minLength": 1 },
+              "lastHolderStalledPid": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "holderStalledCount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+            }
+          }
+        },
         "pause": {
           "type": "object",
           "additionalProperties": false,
@@ -477,6 +560,30 @@
             "preExecUsageRejected": { "type": "boolean" },
             "outputEvidenceDigest": { "type": "string" },
             "evidenceKind": { "type": "string", "enum": ["build", "verification"], "description": "What a failure can be recovered with. Without the key only a test pass counts." },
+            "timeoutStatus": { "type": "string", "enum": ["stalled", "timed_out"] },
+            "timeout": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["quietTimeoutSeconds", "wallTimeoutSeconds", "quietSource", "wallSource", "triggeredAt", "elapsedMs", "quietMs", "lockWaitProtectedMs", "activityAtTrigger", "progressAfterLastLockWait", "groupOutcome"],
+              "properties": {
+                "quietTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                "wallTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                "quietSource": { "type": "string", "enum": ["cli", "env", "user-project", "repository", "user-default", "default"] },
+                "wallSource": { "type": "string", "enum": ["cli", "env", "user-project", "repository", "user-default", "default"] },
+                "triggeredAt": { "type": "string", "minLength": 1 },
+                "elapsedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "quietMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "lockWaitProtectedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "activityAtTrigger": { "type": "string", "enum": ["running", "lock-wait"] },
+                "progressAfterLastLockWait": { "type": "boolean" },
+                "groupOutcome": { "type": "string", "enum": ["terminated", "killed", "ended"] },
+                "lastLockWaitAt": { "type": "string", "minLength": 1 },
+                "lockWaitedSeconds": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "lastHolderStalledAt": { "type": "string", "minLength": 1 },
+                "holderStalledCount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                "lastHolderStalledPid": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+              }
+            },
             "commandHash": { "type": "string", "minLength": 1 },
             "commandSummary": { "type": "string" },
             "exitCode": { "type": "integer", "minimum": 1 },
@@ -501,6 +608,30 @@
               "preExecUsageRejected": { "type": "boolean" },
               "outputEvidenceDigest": { "type": "string" },
               "evidenceKind": { "type": "string", "enum": ["build", "verification"], "description": "What a failure can be recovered with. Without the key only a test pass counts." },
+              "timeoutStatus": { "type": "string", "enum": ["stalled", "timed_out"] },
+              "timeout": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["quietTimeoutSeconds", "wallTimeoutSeconds", "quietSource", "wallSource", "triggeredAt", "elapsedMs", "quietMs", "lockWaitProtectedMs", "activityAtTrigger", "progressAfterLastLockWait", "groupOutcome"],
+                "properties": {
+                  "quietTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                  "wallTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+                  "quietSource": { "type": "string", "enum": ["cli", "env", "user-project", "repository", "user-default", "default"] },
+                  "wallSource": { "type": "string", "enum": ["cli", "env", "user-project", "repository", "user-default", "default"] },
+                  "triggeredAt": { "type": "string", "minLength": 1 },
+                  "elapsedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "quietMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "lockWaitProtectedMs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "activityAtTrigger": { "type": "string", "enum": ["running", "lock-wait"] },
+                  "progressAfterLastLockWait": { "type": "boolean" },
+                  "groupOutcome": { "type": "string", "enum": ["terminated", "killed", "ended"] },
+                  "lastLockWaitAt": { "type": "string", "minLength": 1 },
+                  "lockWaitedSeconds": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "lastHolderStalledAt": { "type": "string", "minLength": 1 },
+                  "holderStalledCount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                  "lastHolderStalledPid": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+                }
+              },
               "correctedCommandHash": { "type": "string", "minLength": 1 },
               "correctedTier": { "type": "string", "enum": ["non-test", "focused", "task-full", "repo-wide"] },
               "reclassificationEvidenceSha256": { "type": "string", "minLength": 1 },

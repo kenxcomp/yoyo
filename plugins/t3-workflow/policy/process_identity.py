@@ -48,6 +48,22 @@ def parse_snapshot(text):
     return found or None
 
 
+def parse_rows(text, pgid):
+    """The living processes of one group, at most MEMBER_LIMIT, from the columns that `group_rows` asks for.
+
+    `comm` is the name of the executable. Arguments are never read, because they can hold secrets."""
+    rows = []
+    for line in text.splitlines():
+        fields = line.split(None, 6)
+        if len(fields) == 7 and fields[2] == str(pgid) and not fields[5].startswith("Z") and len(rows) < MEMBER_LIMIT:
+            try:
+                rows.append({"pid": int(fields[0]), "ppid": int(fields[1]), "pgid": pgid, "elapsed": fields[3],
+                             "cpu": fields[4], "state": fields[5], "comm": os.path.basename(fields[6].strip())[:64]})
+            except ValueError:
+                continue
+    return rows
+
+
 def parse_bsdinfo(data):
     """(start identity, process group), or None."""
     if len(data) != BSDINFO.size:
@@ -128,15 +144,13 @@ class System:
 
     def snapshot(self, timeout=None):
         """Every process as {pid: Process}, or None when the list is not complete."""
-        limit = SNAPSHOT_SECONDS if timeout is None else timeout
-        if limit <= 0:
-            return None
-        try:
-            listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,uid=,stat="], capture_output=True, text=True,
-                                    timeout=limit, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            return None
-        return parse_snapshot(listed.stdout) if listed.returncode == 0 else None
+        listed = _list_processes("pid=,ppid=,pgid=,uid=,stat=", timeout)
+        return None if listed is None else parse_snapshot(listed)
+
+    def group_rows(self, pgid, timeout=None):
+        """The processes of a group for a report, or None without a readable list. It proves nothing."""
+        listed = _list_processes("pid=,ppid=,pgid=,etime=,time=,stat=,ucomm=", timeout)
+        return None if listed is None else parse_rows(listed, pgid)
 
     def is_absent(self, number, *, is_group=False):
         """Whether no process has this ID, or no process is in this group. Only this answer of the system proves it.
@@ -168,6 +182,19 @@ class System:
 
     def sleep(self, seconds):
         time.sleep(seconds)
+
+
+def _list_processes(columns, timeout):
+    """The output of ps with these columns, or None."""
+    limit = SNAPSHOT_SECONDS if timeout is None else timeout
+    if limit <= 0:
+        return None
+    try:
+        listed = subprocess.run(["ps", "-A", "-o", columns], capture_output=True, text=True, errors="replace",
+                                timeout=limit, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return listed.stdout if listed.returncode == 0 else None
 
 
 def _libsystem():
@@ -231,6 +258,16 @@ def _identity_in_group(pid, pgid, system):
     return found[0] if found and found[1] == pgid else None
 
 
+def _is_held_by_runner(run, processes, system):
+    """Whether the leader has ended and its living runner has not read the exit status yet.
+
+    The ID of the group still belongs to this leader then, so every process in the group is one of this run."""
+    leader = processes.get(run["pgid"])
+    return (leader is not None and not is_living(leader) and bool(run.get("runnerStart"))
+            and (leader.ppid, leader.pgid) == (run.get("pid"), run["pgid"])
+            and _runner_state(run, processes, system) == "living")
+
+
 def _group_state(run, processes, known, system):
     """(gone, reused, owned or unknown, the verified members, one sentence)."""
     pgid = run.get("pgid") or 0
@@ -240,7 +277,8 @@ def _group_state(run, processes, known, system):
     if not group:
         return "reused" if is_living(processes.get(pgid)) else "gone", (), "the process group is empty"
     start = run.get("groupStart")
-    if not start:
+    is_held = _is_held_by_runner(run, processes, system)
+    if not start and not is_held:
         return "unknown", (), "the process group has no recorded start identity"
     leader = pgid if pgid in group else None
     if leader:
@@ -252,8 +290,11 @@ def _group_state(run, processes, known, system):
         witness, proven = leader, start
     else:
         # The ID of a group is not used again while a member remains, so one known member proves the whole group.
-        witness, proven = next(((pid, identity) for pid, identity in known
-                                if pid in group and _identity_in_group(pid, pgid, system) == identity), (None, None))
+        if is_held:
+            known = (*known, *((pid, _identity_in_group(pid, pgid, system)) for pid in sorted(group)
+                               if group[pid].uid == system.own_uid()))
+        witness, proven = next(((pid, identity) for pid, identity in known if identity and pid in group
+                                and _identity_in_group(pid, pgid, system) == identity), (None, None))
         if witness is None:
             return "unknown", (), "the group leader has ended and no remaining process was verified before"
     lineage = _own_lineage(processes, system)

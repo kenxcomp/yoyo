@@ -206,6 +206,68 @@ The same build is refused twice on one HEAD, also while a failed test of the sam
 open, because no build resolves that failure. After a repo-wide pass, name a different
 build with `unlock-final --allow-repo-wide --target-command '<command>'`.
 
+## Time limits of a run
+
+`t3-test-gate.py run` ends a command that hangs, with and without a final gate. Each limit
+is a whole number of seconds from 0 to 86400, and 0 switches that limit off.
+
+| Limit | Flag in front of `--` | Variable | Policy key | Default |
+| --- | --- | --- | --- | ---: |
+| Time without output | `--quiet-timeout` | `T3_TEST_GATE_QUIET_TIMEOUT` | `quietTimeoutSeconds` | 600 |
+| Total time | `--wall-timeout` | `T3_TEST_GATE_WALL_TIMEOUT` | `wallTimeoutSeconds` | 1800 |
+
+The first source that names a limit wins: the flag, the variable, `projects.<key>` in the
+user policy, `.t3-test-policy.json` (in a governed task the version at `expectedBaseSha`),
+`default` in the user policy, the built-in value. An invalid value in any of them stops the
+run before it starts (`TIMEOUT_CONFIG_INVALID`). The limits do not change the identity of a
+suite.
+
+**Waiting for a build slot.** A line `[xcodebuild-guard] waiting for build slot` on stderr
+holds back the time without output for 150 seconds, and each further one renews this. The
+total time continues. A warning that the lock holder looks stalled is recorded, but it
+neither protects the run nor sends a signal to the holder.
+
+**When a limit is reached,** the process group gets `SIGTERM`, two seconds later `SIGKILL`.
+The run prints one line `[T3_TEST_GATE_TIMEOUT]` with the reason, the limits, the processes
+and the last output, and exits with 124. A command that returns 124 by itself is an ordinary
+failure. A final-gate run loses its lease and needs a diagnosis, which cannot be
+`invocation-error`. A planning baseline needs none. `status` lists the last 20 in
+`timedOutRuns`.
+
+Choose the limits for your suites:
+
+- Two suites of more than 15 minutes each that wait for the same build slot can exceed 1800
+  seconds together. Raise `--wall-timeout` for them.
+- `xcodebuild -quiet` and similar flags can print nothing for a long time. Raise
+  `--quiet-timeout` or leave the flag out.
+- `XCODEBUILD_GUARD_QUIET=1` or a redirected stderr hides the lines of the guard, so a wait
+  for a slot then counts as silence.
+- A runner that starts many suites, such as `run_isolation_acceptance.py`, needs higher
+  limits or 0.
+
+| Message | Meaning and next step |
+| --- | --- |
+| `[T3_TEST_GATE_TIMEOUT]` with `groupOutcome` `incomplete` or `stateConfirmation` `unconfirmed` | Processes are left, or the end could not be stored. Run the printed `abort-run` command first. With `unconfirmed`, then look in `status` for a diagnosis that is still needed. |
+| `[T3_TEST_GATE_OUTPUT_DROPPED]` or `droppedBytes` | The reader of the output was too slow, and the oldest output was left out. The result is not affected. |
+| `[T3_TEST_GATE_WATCH]` | The activity in `status` is older than usual. The run and its limits continue. |
+| `[T3_TEST_GATE_WARNING]` | Both limits of a final-gate run are off. Somebody has to watch it. |
+
+`reset --confirm` refuses a task state with an active run. End the run with
+`abort-run --kill` first. `--force` archives the state anyway and ends no process.
+
+A command under a limit runs in its own session and writes into pipes, so it cannot use the
+terminal for job control or password prompts. Without a final gate, `--quiet-timeout 0
+--wall-timeout 0` keeps the terminal of the caller. It also ends with its reader, as in
+`t3-test-gate.py run -- <command> | head`. A final-gate run continues, because its output is
+evidence. `SIGTERM`, `SIGINT` and `SIGHUP` of the
+runner are passed on, `SIGHUP` not under `nohup`. If the runner of such an ungoverned
+command gets `SIGKILL`, its command continues without supervision and without a record.
+Without an active timeout or cancellation, a run still settles on the exit of its leader
+within the bounded pipe-drain window even if background descendants linger in the group (so
+background helpers do not delay a normal pass). Once a timeout or cancellation triggers, the
+entire verified process group — including descendants surviving an exited leader — is
+terminated.
+
 ## Runs that are ended automatically
 
 A managed run (`t3-test-gate.py run`) whose result nobody needs any more is ended in two cases:
@@ -233,9 +295,9 @@ neither a pass nor a failure and needs no diagnosis. `status` lists the last 20 
 | `[T3_TEST_GATE_RUN_CLEARED]` | Someone cleared the record while the command ran. There is no result. |
 | `[T3_PAUSE]` in stderr of `result`, `consume` or `reconcile` | No pause was opened, or one can still be open. The report itself is valid. The line says whether `abort-run --kill` is needed. |
 
-New optional keys of `testGate` are `buildRuns`, `cancelledRuns` and `pause`. Leases and
-runs carry `issuedRevision`, runs also `runnerStart`, `groupStart` and `cancel`, and
-diagnoses `evidenceKind`. The files in `t3-pause-claims` of the Git directory are empty and
+New optional keys of `testGate` are `buildRuns`, `cancelledRuns`, `timedOutRuns` and
+`pause`. Leases and runs carry `issuedRevision`, runs also `runnerStart`, `groupStart`,
+`cancel` and `watch`, and diagnoses `evidenceKind`, `timeoutStatus` and `timeout`. The files in `t3-pause-claims` of the Git directory are empty and
 belong to the reports of ungrouped tasks. Leave them in place.
 
 ### Limits
@@ -266,5 +328,10 @@ the new keys, so no old copy may stay in use.
    target with `install-skills.sh --check --with-hooks` and compare the script path of the
    installed test-gate hooks with the new one.
 3. Restart sessions that still use the old skill or hook path. Only then start new runs or
-   add one of the new pattern keys to a shared base. An older loader drops the whole policy
-   file that contains one.
+   add one of the new pattern or timeout keys to a shared base. An older loader drops the
+   whole policy file that contains one.
+
+To switch the timeouts off, set both to 0 and keep the new version. To go back to a version
+without them, let all runs end, settle timed out runs with `abort-run --kill`, record the
+open diagnoses and remove the timeout keys from shared policies. Then check that the old
+version reads the remaining task states (see limit d).
