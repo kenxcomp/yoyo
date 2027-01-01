@@ -124,6 +124,15 @@ class Activity(WatchClock):
         self.assertEqual(watch.freeze(), first)
         self.assertEqual(watch.snapshot()["activity"], "running")
 
+    def test_late_look_finds_the_earlier_deadline(self):
+        """C2: nobody looked until both limits had ended. The total time wins only a tie."""
+        for quiet, wall, status in ((1, 2, "stalled"), (2, 2, "timed_out"), (3, 2, "timed_out")):
+            with self.subTest(quiet=quiet, wall=wall):
+                self.at(0)
+                watch = self.watch(quiet, wall)
+                self.at(3.5)
+                self.assertEqual((watch.expired(), watch.freeze()["status"]), (status, status))
+
     def test_disabled_timers(self):
         watch = self.watch()
         self.at(10**6)
@@ -355,6 +364,18 @@ class Report(WatchClock):
         self.assertEqual(run_watch.safe_tail(text, len(text)), "red\na\\u0007\\u202e")
         self.assertLessEqual(len(run_watch.safe_tail("ä\n".encode() * 4000, 12000).encode()), 2048)
 
+    def test_secret_in_front_of_growing_bytes(self):
+        """C3: each invalid byte becomes three, so the text is longer than the captured tail."""
+        secret = "".join(f"{number:04x}" for number in range(0xa000, 0xa00c))
+        for rest in (670, 676, 680):
+            for captured in (700, 1200):
+                tail = b"\xff" * captured + f"\nTOKEN={secret} ".encode() + b"\xff" * rest
+                self.assertLessEqual(len(tail), invocation_error.MAX_CAPTURE_CHUNK)
+                found = run_watch.safe_tail(tail, len(tail))
+                with self.subTest(rest=rest, captured=captured):
+                    self.assertFalse([part for part in (secret[at:at + 4] for at in range(len(secret) - 3))
+                                      if part in found])
+
     def test_tail_keeps_only_the_numbers_of_a_guard_line(self):
         text = (b"[xcodebuild-guard] waiting for build slot holder=/Users/someone/App waited=61s\n"
                 b"[xcodebuild-guard] WARNING: lock holder pid=5 appears STALLED cmd=/Users/someone/App\n")
@@ -426,6 +447,19 @@ class Writers(unittest.TestCase):
         self.assertGreaterEqual(writer.dropped + taken, total - 4096)
         self.assertLessEqual(writer.dropped, total)
 
+    def test_short_writes_keep_the_limit(self):
+        """C5: a write that joins the last chunk needs room as well."""
+        _, stream = self.pipe()
+        writer = run_watch.BoundedFdWriter(stream)
+        writer.enqueue_wait = 0
+        writer.write(b"x" * (1 << 18))  # More than the pipe takes, so the thread stands still from here on.
+        self.assertTrue(wait_until(lambda: not writer._queue))
+        writer.write(b"x" * (writer.BYTES - 100))
+        for _ in range(200):
+            writer.write(b"y" * 60)
+            self.assertLessEqual(writer._size, writer.BYTES)
+        self.assertGreater(writer.dropped, 0)
+
     def test_shutdown_counts_what_is_left_behind_its_limit(self):
         now = [0.0]
         source, stream = self.pipe()
@@ -449,7 +483,7 @@ class Writers(unittest.TestCase):
         with os.fdopen(target, "w") as stream:
             writer = run_watch.BoundedFdWriter(stream)
             writer.write("text")
-            self.assertTrue(wait_until(lambda: writer._is_closed_outside))
+            self.assertTrue(wait_until(lambda: writer.is_closed_outside))
             writer.write("more")
             run_watch.drain([writer], cap=1, stall=1, with_notices=True)
             self.assertEqual(writer.dropped, 0)
@@ -461,6 +495,41 @@ class Writers(unittest.TestCase):
         writer.write("text", is_notice=True)
         self.assertEqual(text.getvalue(), "bytes text")
         self.assertEqual(writer.pending(with_notices=True), 0)
+
+
+class Supervision(WatchClock):
+    """C2: a command on a clock that only waiting moves."""
+
+    def supervise(self, watch, ends_at, late_output=None):
+        def has_ended(seconds=0.0):
+            self.now = max(self.now, min(self.now + seconds, 1000 + ends_at))
+            return self.now >= 1000 + ends_at
+
+        def sleep(seconds):
+            self.now += seconds
+            if late_output:
+                watch.feed(late_output, is_stderr=False)
+
+        with mock.patch.object(invocation_error.time, "sleep", sleep):
+            return invocation_error._is_expired(SimpleNamespace(has_ended=has_ended), watch)
+
+    def test_late_end_does_not_beat_a_deadline(self):
+        for quiet, wall, ends_at, status in ((0, 1, 1.02, "timed_out"), (1, 0, 1.02, "stalled"),
+                                             (1, 1, 1.02, "timed_out"), (1, 1.01, 1.02, "stalled"),
+                                             (1, 2, 0.99, None)):
+            with self.subTest(quiet=quiet, wall=wall, ends_at=ends_at):
+                self.at(0)
+                watch = self.watch(quiet, wall)
+                self.assertEqual(self.supervise(watch, ends_at), bool(status))
+                self.assertEqual((watch.freeze() or {}).get("status"), status)
+
+    def test_output_in_the_pipe_moves_only_the_quiet_deadline(self):
+        for wall, is_expired in ((9, False), (1.03, True)):
+            with self.subTest(wall=wall):
+                self.at(0)
+                watch = self.watch(1, wall)
+                self.assertEqual(self.supervise(watch, 1.5, b"waiting in the pipe"), is_expired)
+                self.assertEqual((watch.freeze() or {}).get("status"), "timed_out" if is_expired else None)
 
 
 class Launching(unittest.TestCase):
@@ -498,6 +567,17 @@ class Launching(unittest.TestCase):
             self.assertEqual((result["exitCode"], result["timeout"], result["preExecUsageRejected"],
                               result["spawnFailureKind"]), (124, "ended", False, None))
         self.assertEqual(len(ended), 2)
+
+    def test_only_a_run_without_evidence_stops_reading_for_a_lost_reader(self):
+        """C8"""
+        class Lost(io.BytesIO):
+            is_closed_outside = True
+
+        command = [sys.executable, "-c", "import os\nfor _ in range(99): os.write(1, b'x' * 65536)"]
+        for stops_unread in (True, False):
+            result = invocation_error.run_managed_with_tee(command, cwd="/", env=dict(os.environ),
+                                                           streams=(Lost(), io.BytesIO()), stops_unread=stops_unread)
+            self.assertEqual(result["exitCode"] == 0, not stops_unread)
 
     def test_hangup_is_forwarded_unless_it_is_ignored(self):
         previous = signal.getsignal(signal.SIGHUP)
@@ -854,6 +934,55 @@ class EndOfRun(StoredGate):
         self.assertEqual((end.has_marker, settled["stateConfirmation"]), (True, "unconfirmed"))
         self.assertTrue(stale_run.has_termination_marker(self.stored["activeRun"]))
 
+    def test_unconfirmed_end_claims_no_lease_and_no_diagnosis(self):
+        """C9"""
+        cli, claim = support.load_script("t3-test-gate.py"), "diagnosis is REQUIRED"
+
+        def footer(end, settled):
+            notes = []
+            output = SimpleNamespace(settle=dict, told_loss=lambda: None, notice=notes.append)
+            code = cli._end_of_timed_out_run(output, end, settled, [(b"", 0)] * 2, metrics=None, tier="task-full",
+                                             run_id="run", head=base.HEAD, cwd=self.repo, pgid=20)
+            self.assertEqual(code, 124)
+            return "".join(notes)
+
+        end = self.end()._replace(processes=[])
+        with self.lock():
+            text = footer(end, self.settle(end))
+        self.assertIsNotNone(self.stored["lease"])
+        for word in (claim, "is revoked", "record-failure-cause"):
+            self.assertNotIn(word, text)
+        self.assertLess(text.index("Recovery: python3"), text.index("Run the recovery command above first"))
+        self.assertIn("status --cwd", text)
+        text = footer(end, dict(stateConfirmation="unconfirmed"))  # The claim has disappeared. Nothing to recover.
+        self.assertNotIn(claim, text)
+        self.assertNotIn("recovery command", text)
+        text = footer(end, self.settle(end))
+        self.assertIn(claim, text)
+        self.assertIn("record-failure-cause", text)
+
+    @staticmethod
+    def kill_group(pgid):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+
+    def test_ended_leader_with_a_living_helper(self):
+        """C1: the leader ended before the end of the run looked at it, and no helper was verified before."""
+        for run_id in ("run", None):
+            with self.subTest(run_id=run_id):
+                child = subprocess.Popen(["/bin/sh", "-c", "sleep 60 & exit 0"], start_new_session=True)
+                self.addCleanup(self.kill_group, child.pid)
+                self.assertTrue(invocation_error._has_ended(child.pid, 10))
+                self.reset(watch=dict(WATCH), pid=os.getpid(), pgid=child.pid)
+                launch = SimpleNamespace(proc=child, has_ended=lambda seconds=0.0: True, wait=child.wait,
+                                         forward=lambda signum: self.fail("the proof needs no fallback"))
+                end = test_gate.end_timed_out_run(launch, self.subject, cwd=self.repo, run_id=run_id,
+                                                  system=process_identity.SYSTEM)
+                self.assertEqual((end.signals, end.outcome, end.group_ended), (["SIGTERM"], "terminated", True))
+                self.assertEqual(len(end.termination["members"]), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(child.pid, 0)
+
     def test_earlier_cancellation_wins(self):
         intent = dict(operationId="o", reason=stale_run.NEWER_STATE, requestedAt="t", leaseRevision=5, members=[])
         self.reset(watch=dict(WATCH), cancel=intent)
@@ -995,6 +1124,18 @@ class CommandLine(unittest.TestCase):
                 self.assertEqual("[T3_TEST_GATE_OUTPUT_DROPPED]" in text, code == 6)
                 if code == 124:
                     self.assertIn('"status":"timed_out"', text)
+
+    def test_endless_producer_ends_with_its_reader(self):
+        """C8: as in `t3-test-gate.py run -- yes | head -1`."""
+        process = self.start("--wall-timeout", "30", "--", "/usr/bin/yes", stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        self.addCleanup(process.stderr.close)
+        began = time.monotonic()
+        self.assertEqual(process.stdout.readline(), b"y\n")
+        process.stdout.close()
+        self.assertNotIn(process.wait(20), (0, 124))
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertNotIn(b"T3_TEST_GATE", process.stderr.read())
 
     def test_full_stderr_does_not_hold_the_start(self):
         source, target = os.pipe()

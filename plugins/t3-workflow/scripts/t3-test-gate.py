@@ -270,7 +270,7 @@ def _end_of_cancelled_run(output, cwd, run_id, exit_code, system):
 
 
 def _report_timeout(output, end, settled, tails, *, pgid, run_id=None, cwd=None):
-    """The structured line about a timeout, with the way to recover what could not be finished."""
+    """The structured line about a timeout, with the way to recover what could not be finished. Returns this way."""
     from policy import run_watch
     recovery = None
     if run_id and (not end.group_ended or settled.get("persistenceError")):
@@ -289,6 +289,7 @@ def _report_timeout(output, end, settled, tails, *, pgid, run_id=None, cwd=None)
         error=settled.get("persistenceError"), dropped=dropped, recovery=recovery))
     if recovery:
         output.notice(f"Recovery: {recovery}\n")
+    return recovery
 
 
 def _run_failure(exc):
@@ -314,7 +315,7 @@ def _end_of_timed_out_run(output, end, settled, tails, *, metrics, tier, run_id,
     if scope in ("focused", "task-full", "repo-wide"):
         _emit_quality(metrics, event_id=_safe_event_id("baseline" if is_planning else "fail", head, scope, run_id),
                       outcome="failed", scope=scope, duration_ms=elapsed)
-    _report_timeout(output, end, settled, tails, pgid=pgid, run_id=run_id, cwd=cwd)
+    recovery = _report_timeout(output, end, settled, tails, pgid=pgid, run_id=run_id, cwd=cwd)
     what = f"on HEAD {head[:12]} ({end.termination['status']}, exit={run_watch.EXIT_CODE}, duration={elapsed}ms)"
     if is_planning:
         output.notice(f"\n[T3_TEST_GATE_PLANNING_BASELINE] A timeout ended this baseline {what}. Diagnostic only, no "
@@ -322,7 +323,13 @@ def _end_of_timed_out_run(output, end, settled, tails, *, metrics, tier, run_id,
         return run_watch.EXIT_CODE
     output.notice(f"\n[T3_TEST_GATE_FINAL_FAILURE] A timeout ended this {scope} run {what}.\n"
                   + run_watch.guidance(end.termination, end.watch))
-    if end.group_ended:
+    if settled["stateConfirmation"] != "confirmed":
+        # Neither the revoked lease nor the diagnosis is known to be stored.
+        output.notice("The workflow state does not confirm the end of this run. "
+                      + ("Run the recovery command above first. Then look" if recovery else "Look")
+                      + " for a pending diagnosis in:\n"
+                      f"  python3 -B \"{Path(__file__).resolve()}\" status --cwd {shlex.quote(str(cwd))}\n")
+    elif end.group_ended:
         output.notice("The final-gate lease of this run is revoked and a diagnosis is REQUIRED before the next "
                       "unlock:\n"
                       f"  python3 -B \"{Path(__file__).resolve()}\" record-failure-cause --category <category> "
@@ -472,6 +479,7 @@ def _run(args, output, system, checkpoint):
                 watch=watch,
                 on_timeout=time_out,
                 streams=(output.out, output.err),
+                stops_unread=not managed_final,  # The output of a managed run is evidence, also without a reader.
             )
             if publisher:
                 publisher.stop()

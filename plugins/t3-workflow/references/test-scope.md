@@ -247,7 +247,7 @@ Choose the limits for your suites:
 
 | Message | Meaning and next step |
 | --- | --- |
-| `[T3_TEST_GATE_TIMEOUT]` with `groupOutcome` `incomplete` or `stateConfirmation` `unconfirmed` | Processes are left, or the end could not be stored. Run the printed `abort-run` command. |
+| `[T3_TEST_GATE_TIMEOUT]` with `groupOutcome` `incomplete` or `stateConfirmation` `unconfirmed` | Processes are left, or the end could not be stored. Run the printed `abort-run` command first. With `unconfirmed`, then look in `status` for a diagnosis that is still needed. |
 | `[T3_TEST_GATE_OUTPUT_DROPPED]` or `droppedBytes` | The reader of the output was too slow, and the oldest output was left out. The result is not affected. |
 | `[T3_TEST_GATE_WATCH]` | The activity in `status` is older than usual. The run and its limits continue. |
 | `[T3_TEST_GATE_WARNING]` | Both limits of a final-gate run are off. Somebody has to watch it. |
@@ -257,7 +257,9 @@ Choose the limits for your suites:
 
 A command under a limit runs in its own session and writes into pipes, so it cannot use the
 terminal for job control or password prompts. Without a final gate, `--quiet-timeout 0
---wall-timeout 0` keeps the terminal of the caller. `SIGTERM`, `SIGINT` and `SIGHUP` of the
+--wall-timeout 0` keeps the terminal of the caller. It also ends with its reader, as in
+`t3-test-gate.py run -- <command> | head`. A final-gate run continues, because its output is
+evidence. `SIGTERM`, `SIGINT` and `SIGHUP` of the
 runner are passed on, `SIGHUP` not under `nohup`. If the runner of such an ungoverned
 command gets `SIGKILL`, its command continues without supervision and without a record.
 

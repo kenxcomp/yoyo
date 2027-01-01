@@ -726,11 +726,6 @@ def _spawn_failure(exc, started, runner, err):
     return {"exitCode": exit_code, "durationMs": duration_ms, **evidence}
 
 
-def _write_all(fd, data):
-    while data:
-        data = data[os.write(fd, data):]
-
-
 def _wait_for_end(pid):
     """Wait until this child has ended, and leave its exit status unread. So the ID still belongs to it afterwards."""
     if hasattr(os, "waitid"):
@@ -869,14 +864,15 @@ def _forwarded_signals():
 
 
 def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None, on_running=None,
-                         watch=None, on_timeout=None, streams=None):
+                         watch=None, on_timeout=None, streams=None, stops_unread=False):
     """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20).
 
     The command starts only after `on_started(pgid)` has returned. With the result False nothing of it runs, and the
     result has `notStarted`. `on_running()` is called when the command has started.
 
     With a `watch`, `on_timeout(launch)` ends the group of a command that has reached a deadline. Its return value is
-    then the `timeout` of the result. `streams` replaces stdout and stderr with writers of bytes."""
+    then the `timeout` of the result. `streams` replaces stdout and stderr with writers of bytes. With `stops_unread`,
+    a stream whose reader has gone is not read any more, so that the command gets SIGPIPE as without this process."""
     out, err = streams or (getattr(sys.stdout, "buffer", sys.stdout), sys.stderr)
     started = time.monotonic()
     runner = runner or detect_runner(exec_argv=exec_argv)
@@ -904,7 +900,7 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
             launch.discard()
             return _spawn_failure(OSError(code, os.strerror(code), exec_argv[0]), started, runner, err)
         return _tee(launch, started, runner, on_running, restore_signals, (out, getattr(err, "buffer", err)), watch,
-                    on_timeout)
+                    on_timeout, stops_unread)
     finally:
         # After an exception the launcher still waits. This ends it without a start.
         launch.close()
@@ -912,20 +908,24 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
 
 
 def _is_expired(launch, watch):
-    """Supervise the command. False when it has ended by itself, True when a deadline won and is frozen."""
+    """Supervise the command. False when it has ended by itself, True when a deadline won and is frozen.
+
+    An end that was not seen before its deadline is late. Nothing after the deadline accepts it."""
+    from policy.run_watch import STALLED
     while True:
         left = watch.remaining()
         if launch.has_ended(1.0 if left is None else min(left, 1.0)):
             return False
-        if watch.expired():
-            # After a suspension, the output of the meantime is still in the pipe. The readers get a moment for it.
-            if launch.has_ended(0.05):
-                return False
-            if watch.freeze():
-                return True
+        if watch.expired() == STALLED:
+            # After a suspension, the output of the meantime is still in the pipe. The readers get a moment for it, and
+            # only such output can move the quiet deadline. The total time goes on.
+            time.sleep(0.05)
+        if watch.freeze():
+            return True
 
 
-def _tee(launch, started, runner, on_running, restore_signals, streams, watch=None, on_timeout=None):
+def _tee(launch, started, runner, on_running, restore_signals, streams, watch=None, on_timeout=None,
+         stops_unread=False):
     """Stream the output of the running command until it ends, and describe its result."""
     out_collector = _StreamCollector(runner=runner)
     err_collector = _StreamCollector(runner=runner)
@@ -951,6 +951,8 @@ def _tee(launch, started, runner, on_running, restore_signals, streams, watch=No
                     dest.flush()
                 except OSError:
                     pass
+                if stops_unread and getattr(dest, "is_closed_outside", False):
+                    break
         finally:
             collector.finish()
             try:

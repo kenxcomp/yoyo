@@ -208,8 +208,8 @@ class RunWatch:
         return wall, quiet
 
     def _status(self, now):
-        wall, quiet = self._deadlines()
-        if wall is not None and now >= wall:
+        wall, quiet = self._deadlines()  # The earlier one counts, also when a late look finds both expired.
+        if wall is not None and now >= wall and (quiet is None or wall <= quiet):
             return TIMED_OUT
         return STALLED if quiet is not None and now >= quiet else None
 
@@ -300,7 +300,7 @@ class BoundedFdWriter:
         self._busy = (0, False)  # What the thread still has to write of its chunk, and whether that is a notice.
         self._changed = threading.Condition()
         self._progress_at, self._dropped_at = clock(), None
-        self._is_closed_outside = False
+        self.is_closed_outside = False
         self._thread = None
 
     def limit_wait(self, quiet):
@@ -334,10 +334,11 @@ class BoundedFdWriter:
         return len(self._queue) < self.CHUNKS and self._size + size <= self.BYTES
 
     def _put(self, raw, is_notice):
-        if self._is_closed_outside:
+        if self.is_closed_outside:
             return
         last = self._queue[-1] if self._queue else None
-        if last and last[1] == is_notice and len(last[0]) + len(raw) <= min(self.CHUNK_BYTES, self.BYTES):
+        if (last and last[1] == is_notice and len(last[0]) + len(raw) <= self.CHUNK_BYTES
+                and self._size + len(raw) <= self.BYTES):
             last[0].extend(raw)  # Many short lines must not use up the number of chunks.
             self._size += len(raw)
             return
@@ -377,11 +378,10 @@ class BoundedFdWriter:
                 except OSError as exc:
                     with self._changed:
                         # Nobody reads any more, as behind `| head`. That is no loss to report.
-                        self._is_closed_outside = exc.errno == errno.EPIPE
-                        self.dropped += 0 if self._is_closed_outside else len(rest)
-                        if self._is_closed_outside:
-                            self._queue.clear()
-                            self._size = 0
+                        if exc.errno == errno.EPIPE:
+                            self.is_closed_outside, self._queue, self._size = True, deque(), 0
+                        else:
+                            self.dropped += len(rest)
                     rest = rest[:0]
                 with self._changed:
                     self._busy = (len(rest), is_notice)
@@ -443,7 +443,7 @@ def _bounded(text, limit):
 
 
 def safe_tail(tail, total):
-    """The end of a stream for the report. `total` is the size of the whole stream."""
+    """The end of a stream for the report, redacted before it is cut. `total` is the size of the whole stream."""
     from policy import invocation_error
     text = bytes(tail).decode("utf-8", "replace")
     if total > len(tail):
@@ -452,7 +452,7 @@ def safe_tail(tail, total):
         text = text if newline else "[a long line without its beginning is left out]"
     text = _ANSI.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
     text = _GUARD_DETAILS.sub(lambda found: found.group(1) + (f" ({found.group(2)})" if found.group(2) else ""), text)
-    return _bounded(_printable(invocation_error.redact_and_bound(text)), TAIL_BYTES)
+    return _bounded(_printable(invocation_error._redact_bounded_text(text)), TAIL_BYTES)
 
 
 def report_line(termination, watch, *, outcome, signals, processes, tails, confirmation, error=None, dropped=None,

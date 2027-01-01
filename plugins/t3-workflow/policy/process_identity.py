@@ -258,6 +258,16 @@ def _identity_in_group(pid, pgid, system):
     return found[0] if found and found[1] == pgid else None
 
 
+def _is_held_by_runner(run, processes, system):
+    """Whether the leader has ended and its living runner has not read the exit status yet.
+
+    The ID of the group still belongs to this leader then, so every process in the group is one of this run."""
+    leader = processes.get(run["pgid"])
+    return (leader is not None and not is_living(leader) and bool(run.get("runnerStart"))
+            and (leader.ppid, leader.pgid) == (run.get("pid"), run["pgid"])
+            and _runner_state(run, processes, system) == "living")
+
+
 def _group_state(run, processes, known, system):
     """(gone, reused, owned or unknown, the verified members, one sentence)."""
     pgid = run.get("pgid") or 0
@@ -267,7 +277,8 @@ def _group_state(run, processes, known, system):
     if not group:
         return "reused" if is_living(processes.get(pgid)) else "gone", (), "the process group is empty"
     start = run.get("groupStart")
-    if not start:
+    is_held = _is_held_by_runner(run, processes, system)
+    if not start and not is_held:
         return "unknown", (), "the process group has no recorded start identity"
     leader = pgid if pgid in group else None
     if leader:
@@ -279,8 +290,11 @@ def _group_state(run, processes, known, system):
         witness, proven = leader, start
     else:
         # The ID of a group is not used again while a member remains, so one known member proves the whole group.
-        witness, proven = next(((pid, identity) for pid, identity in known
-                                if pid in group and _identity_in_group(pid, pgid, system) == identity), (None, None))
+        if is_held:
+            known = (*known, *((pid, _identity_in_group(pid, pgid, system)) for pid in sorted(group)
+                               if group[pid].uid == system.own_uid()))
+        witness, proven = next(((pid, identity) for pid, identity in known if identity and pid in group
+                                and _identity_in_group(pid, pgid, system) == identity), (None, None))
         if witness is None:
             return "unknown", (), "the group leader has ended and no remaining process was verified before"
     lineage = _own_lineage(processes, system)

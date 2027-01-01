@@ -442,6 +442,32 @@ class PauseSlots(unittest.TestCase):
             self.holds(human_direct_receipt="../outside")
 
 
+class EndedLeader(unittest.TestCase):
+    def observe(self, run=(), rows=(), identities=()):
+        """Runner 10 has not read the exit status of leader 20, and helper 21 is alive."""
+        system = Clock({1000: Process(1, 1000, 501, "S"), 10: Process(1, 10, 501, "S"), 20: Process(10, 20, 501, "Z"),
+                        21: Process(1, 20, 501, "S"), **dict(rows)},
+                       {10: "runner", 21: "helper", **dict(identities)})
+        return process_identity.observe(run_record(**{"runnerStart": "runner", **dict(run)}), system=system)
+
+    def test_unread_leader_proves_its_group(self):
+        for run in ({}, dict(groupStart="leader")):
+            seen = self.observe(run)
+            self.assertEqual((seen.status, seen.members), (OWNED_LIVE, ((21, "helper"),)))
+
+    def test_every_part_of_the_proof_counts(self):
+        for case, options in (
+            ("another parent", dict(rows={20: Process(1, 20, 501, "Z")})),
+            ("another group", dict(rows={20: Process(10, 19, 501, "Z")})),
+            ("no recorded runner", dict(run=dict(runnerStart=None))),
+            ("another runner", dict(identities={10: "other"})),
+            ("an ended runner", dict(rows={10: Process(1, 10, 501, "Z")})),
+            ("an unreadable helper", dict(identities={21: None})),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(self.observe(**options).status, process_identity.UNKNOWN)
+
+
 class PlatformParsers(unittest.TestCase):
     def test_process_list(self):
         # Recorded from `ps -A -o pid=,ppid=,pgid=,uid=,stat=` on macOS and from procps on Linux.
