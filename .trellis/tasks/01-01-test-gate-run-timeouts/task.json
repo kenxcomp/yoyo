@@ -1,0 +1,31 @@
+{
+  "id": "test-gate-run-timeouts",
+  "name": "test-gate-run-timeouts",
+  "title": "Add quiet-watch and wall-clock timeouts to t3-test-gate run (Issue #72)",
+  "description": "GitHub Issue #72 (https://github.com/kenxcomp/yoyo/issues/72): Add configurable quiet/stall watchdog and hard wall-clock timeouts to t3-test-gate.py run, excluding legitimate xcodebuild-guard lock-wait heartbeats, with clean process-group termination, activeRun finalization, and diagnostics.",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "zy06637",
+  "assignee": "zy06637",
+  "createdAt": "2027-01-01",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {
+    "github_issue": "72",
+    "github_issue_url": "https://github.com/kenxcomp/yoyo/issues/72",
+    "related_issue": "https://github.com/kenxcomp/kenledger/issues/54",
+    "handoff_id": "xh-598af44bbc3c1121be1549223d23a853"
+  }
+}
