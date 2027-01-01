@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from policy import build_evidence, heavy_build, invocation_error, test_gate
 import stale_run_support as support
@@ -311,6 +311,71 @@ class PolicyOrder(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         test_gate.validate_policy({"v": 1, key: value})
                 test_gate.validate_policy({"v": 1, key: ["x" * 512] * 64})
+        for key in test_gate.TIMEOUT_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual((schema[key]["type"], schema[key]["minimum"], schema[key]["maximum"]), ("integer", 0, 86400))
+                for value in (-1, 86401, 1.0, True, "5", None):
+                    with self.assertRaises(ValueError):
+                        test_gate.validate_policy({"v": 1, key: value})
+                for value in (0, 86400):
+                    test_gate.validate_policy({"v": 1, key: value})
+
+
+class RunLimits(unittest.TestCase):
+    """Where the timeouts of `run` come from."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.user = Path(folder.name, "repo").resolve(), Path(folder.name, "user.json")
+        self.root.mkdir()
+        environ = {key: value for key, value in os.environ.items()
+                   if not key.startswith("GIT_") and not key.startswith("T3_TEST_GATE_")}
+        patched = mock.patch.dict(os.environ, dict(environ, T3_TEST_POLICY_CONFIG=str(self.user)), clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "start")
+
+    def git(self, *args):
+        options = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
+        return subprocess.run(["git", *options, *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+
+    def project(self, **fields):
+        (self.root / ".t3-test-policy.json").write_text(json.dumps({"v": 1, **fields}))
+
+    def test_order_of_the_layers(self):
+        limits = lambda **flags: tuple(test_gate.resolve_run_limits(self.root, None, **flags))
+        self.assertEqual(limits(), (600, 1800, "default", "default"))
+        self.user.write_text(json.dumps({"v": 1, "default": {"quietTimeoutSeconds": 1, "wallTimeoutSeconds": 2}}))
+        self.assertEqual(limits(), (1, 2, "user-default", "user-default"))
+        self.project(quietTimeoutSeconds=3)
+        self.assertEqual(limits(), (3, 2, "repository", "user-default"))
+        self.user.write_text(json.dumps({"v": 1, "projects": {"repo": {"wallTimeoutSeconds": 0}}}))
+        self.assertEqual(limits(), (3, 0, "repository", "user-project"))
+        with mock.patch.dict(os.environ, T3_TEST_GATE_WALL_TIMEOUT="7"):
+            self.assertEqual(limits(quiet="5"), (5, 7, "cli", "env"))
+        below = self.root / "below"
+        below.mkdir()
+        self.assertEqual(test_gate.resolve_run_limits(below, None).quiet, 3)
+
+    def test_governed_run_reads_the_pinned_policy(self):
+        self.project(quietTimeoutSeconds=3)
+        self.git("add", "."), self.git("commit", "-qm", "base")
+        base_sha = self.git("rev-parse", "HEAD")
+        self.project(quietTimeoutSeconds=99999)
+        ctx = dict(info=dict(worktreeRoot=self.root), projectId="repo", state=dict(taskMeta=dict(expectedBaseSha=base_sha)))
+        self.assertEqual(test_gate.resolve_run_limits(self.root, ctx).quiet, 3)
+        with self.assertRaisesRegex(ValueError, "TIMEOUT_CONFIG_INVALID: quietTimeoutSeconds in "):
+            test_gate.resolve_run_limits(self.root, None, quiet="5")
+
+    def test_only_an_invalid_timeout_stops_the_run(self):
+        """Another mistake drops its layer as before, with the timeouts of that layer."""
+        self.project(quietTimeoutSeconds=3, maxFocusedTargets="many")
+        self.assertEqual(test_gate.resolve_run_limits(self.root, None).quiet_source, "default")
+        self.project(quietTimeoutSeconds="3", maxFocusedTargets="many")
+        with self.assertRaisesRegex(ValueError, "TIMEOUT_CONFIG_INVALID"):
+            test_gate.resolve_run_limits(self.root, None)
 
 
 class Evidence(unittest.TestCase):

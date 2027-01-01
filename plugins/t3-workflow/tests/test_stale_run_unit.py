@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from communication import continuation, group_store
 from policy import pause_fence, process_identity, stale_run, test_gate
@@ -129,6 +129,11 @@ class LeaseRules(unittest.TestCase):
             (run_record(cancel={}), LIVE, {}, "refuses"),
             (run_record(cancel=dict(reason="newer-state")), LIVE, {}, "ends"),
             (None, LIVE, {}, None),
+            # A timeout that is not settled is never dead or replaced.
+            (run_record(headSha=OTHER, watch=dict(termination=dict(phase="incomplete"))), GONE, {}, "ends"),
+            (run_record(watch=dict(termination=dict(phase="incomplete"))), GONE, {}, "refuses"),
+            (run_record(watch=dict(termination=dict(phase="incomplete"))), LIVE, dict(refuses_same_state=False), "refuses"),
+            (run_record(watch=dict(activity="running")), GONE, {}, None),
         ):
             with self.subTest(run=run, seen=seen, options=options), \
                     mock.patch.object(process_identity, "observe", return_value=seen):
@@ -473,13 +478,13 @@ class PlatformParsers(unittest.TestCase):
 
 class Structure(unittest.TestCase):
     def test_module_sizes(self):
-        for name in ("heavy_build", "build_evidence", "process_identity", "stale_run", "pause_fence"):
+        for name in ("heavy_build", "build_evidence", "process_identity", "stale_run", "pause_fence", "run_watch"):
             with self.subTest(module=name):
                 self.assertLessEqual(len((ROOT / f"policy/{name}.py").read_text().splitlines()), 500)
 
     def test_validator_and_schema_have_the_same_keys(self):
-        script = (ROOT / "scripts/t3-workflow-state.sh").read_text()
-        script = script[script.index("my $validate_test_gate_ast"):]
+        whole = (ROOT / "scripts/t3-workflow-state.sh").read_text()
+        script = whole[whole.index("my $validate_test_gate_ast"):]
         gate = json.loads((ROOT / "references/workflow-state.schema.json").read_text())["properties"]["testGate"]
         keys = gate["properties"]
         run, build = keys["activeRun"]["properties"], keys["buildRuns"]["items"]["properties"]
@@ -494,14 +499,21 @@ class Structure(unittest.TestCase):
             ("{$list}[1][$i], ", build),
             ("{pendingFailureDiagnosis}, ", keys["pendingFailureDiagnosis"]["properties"]),
             ("{failureHistory}[1][$i], ", keys["failureHistory"]["items"]["properties"]),
+            ("{timedOutRuns}[1][$i], ", keys["timedOutRuns"]["items"]["properties"]),
+            ("{watch}, ", run["watch"]["properties"]),
+            ("{termination}, ", run["watch"]["properties"]["termination"]["properties"]),
+            ("{timeout}, ", keys["pendingFailureDiagnosis"]["properties"]["timeout"]["properties"]),
         ):
             with self.subTest(call=call):
-                found = re.search(r"\$req_obj_keys->\(\S*" + re.escape(call) + r"(.*?)\);", script, re.S)
+                found = re.search(r"\$req_obj_keys->\(\S*" + re.escape(call) + r"(.*?)\);", whole, re.S)
                 named = set(" ".join(re.findall(r"qw\((.*?)\)", found.group(1), re.S)).split())
                 self.assertEqual(named | ({"reason"} if node is build else set()), set(node))
         self.assertEqual(set(keys["verifiedFullRuns"]["items"]["properties"]) | {"reason"}, set(build))
         named = " ".join(re.findall(r"qw\((.*?)\)", script[:script.index("for my $k (@req_k)")], re.S)).split()
         self.assertEqual(set(named), set(keys))
+        for field in ("timeout", "timeoutStatus"):
+            self.assertEqual(keys["pendingFailureDiagnosis"]["properties"][field],
+                             keys["failureHistory"]["items"]["properties"][field])
 
 
 if __name__ == "__main__":

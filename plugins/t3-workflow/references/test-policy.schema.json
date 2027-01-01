@@ -11,6 +11,8 @@
     "allowRepoWideInFinalGate": { "type": "boolean" },
     "allowWholeTargetInFocused": { "type": "boolean" },
     "strictUnknownScripts": { "type": "boolean" },
+    "quietTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+    "wallTimeoutSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
     "focusedPatterns": {
       "type": "array",
       "maxItems": 64,

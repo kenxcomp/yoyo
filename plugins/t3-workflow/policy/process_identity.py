@@ -48,6 +48,22 @@ def parse_snapshot(text):
     return found or None
 
 
+def parse_rows(text, pgid):
+    """The living processes of one group, at most MEMBER_LIMIT, from the columns that `group_rows` asks for.
+
+    `comm` is the name of the executable. Arguments are never read, because they can hold secrets."""
+    rows = []
+    for line in text.splitlines():
+        fields = line.split(None, 6)
+        if len(fields) == 7 and fields[2] == str(pgid) and not fields[5].startswith("Z") and len(rows) < MEMBER_LIMIT:
+            try:
+                rows.append({"pid": int(fields[0]), "ppid": int(fields[1]), "pgid": pgid, "elapsed": fields[3],
+                             "cpu": fields[4], "state": fields[5], "comm": os.path.basename(fields[6].strip())[:64]})
+            except ValueError:
+                continue
+    return rows
+
+
 def parse_bsdinfo(data):
     """(start identity, process group), or None."""
     if len(data) != BSDINFO.size:
@@ -128,15 +144,13 @@ class System:
 
     def snapshot(self, timeout=None):
         """Every process as {pid: Process}, or None when the list is not complete."""
-        limit = SNAPSHOT_SECONDS if timeout is None else timeout
-        if limit <= 0:
-            return None
-        try:
-            listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,uid=,stat="], capture_output=True, text=True,
-                                    timeout=limit, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            return None
-        return parse_snapshot(listed.stdout) if listed.returncode == 0 else None
+        listed = _list_processes("pid=,ppid=,pgid=,uid=,stat=", timeout)
+        return None if listed is None else parse_snapshot(listed)
+
+    def group_rows(self, pgid, timeout=None):
+        """The processes of a group for a report, or None without a readable list. It proves nothing."""
+        listed = _list_processes("pid=,ppid=,pgid=,etime=,time=,stat=,ucomm=", timeout)
+        return None if listed is None else parse_rows(listed, pgid)
 
     def is_absent(self, number, *, is_group=False):
         """Whether no process has this ID, or no process is in this group. Only this answer of the system proves it.
@@ -168,6 +182,19 @@ class System:
 
     def sleep(self, seconds):
         time.sleep(seconds)
+
+
+def _list_processes(columns, timeout):
+    """The output of ps with these columns, or None."""
+    limit = SNAPSHOT_SECONDS if timeout is None else timeout
+    if limit <= 0:
+        return None
+    try:
+        listed = subprocess.run(["ps", "-A", "-o", columns], capture_output=True, text=True, errors="replace",
+                                timeout=limit, stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return listed.stdout if listed.returncode == 0 else None
 
 
 def _libsystem():

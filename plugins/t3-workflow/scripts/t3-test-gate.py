@@ -20,6 +20,7 @@ from observability.quality import record_quality
 from policy import BUILD, VERIFICATION, invocation_error, test_gate
 
 BLOCK_EXIT_CODE = 42
+RUN_ERRORS = (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired)
 
 
 def _stage_num(stage_name):
@@ -211,23 +212,126 @@ def _is_attached(cwd, run_id, pgid, system, checkpoint):
     return is_attached
 
 
-def _end_of_cancelled_run(cwd, run_id, exit_code, system):
+class Output:
+    """Both streams of one `run` invocation. Nothing else of it may write to them, because only these writers can never
+    block the exit."""
+
+    def __init__(self):
+        from policy import run_watch
+        self._drain = run_watch.drain
+        self.out, self.err = run_watch.BoundedFdWriter(sys.stdout), run_watch.BoundedFdWriter(sys.stderr)
+        self._has_told_loss = False
+
+    def limit_wait(self, quiet):
+        self.out.limit_wait(quiet)
+        self.err.limit_wait(quiet)
+
+    def notice(self, text):
+        self.err.write(text, is_notice=True)
+
+    def report(self, text):
+        """A notice behind everything that the command has printed."""
+        self.settle()
+        self.notice(text)
+
+    def settle(self):
+        """Let the output of the command leave first. Returns the lost bytes per stream, empty without a loss."""
+        self._drain((self.out, self.err), cap=5.0, stall=0.5)
+        return {name: writer.dropped for name, writer in (("stdout", self.out), ("stderr", self.err)) if writer.dropped}
+
+    def told_loss(self):
+        self._has_told_loss = True
+
+    def flush(self):
+        """Notices leave before a command that inherits the streams."""
+        self._drain((self.err, self.out), cap=1.0, stall=1.0, with_notices=True)
+
+    def close(self):
+        dropped = self.settle()
+        if dropped and not self._has_told_loss:
+            self.notice(f"[T3_TEST_GATE_OUTPUT_DROPPED] {encode({'droppedBytes': dropped})} The reader of this output "
+                        "was too slow. The result of the command is not affected.\n")
+        self.flush()
+
+
+def _end_of_cancelled_run(output, cwd, run_id, exit_code, system):
     """Help to close a run with an intent, and tell the caller that its command gave no result."""
     from policy import stale_run
     # The canceller knows whether its second signal was needed, so it gets a moment to write the record itself.
     outcome = stale_run.KILLED if exit_code == -signal.SIGKILL else stale_run.TERMINATED
     is_closed = stale_run.close_run(cwd, run_id, system=system, outcome=outcome, grace=2.0)
-    sys.stderr.write(
+    output.report(
         f"\n[T3_TEST_GATE_CANCELLED] Run {run_id} was cancelled. Its result is not recorded and needs no diagnosis.\n"
     )
     if not is_closed:
-        sys.stderr.write("Processes of the run are left, so its record stays. End it with: "
-                         f"python3 -B \"{Path(__file__).resolve()}\" abort-run --kill\n")
+        output.notice("Processes of the run are left, so its record stays. End it with: "
+                      f"python3 -B \"{Path(__file__).resolve()}\" abort-run --kill\n")
     return BLOCK_EXIT_CODE
 
 
+def _report_timeout(output, end, settled, tails, *, pgid, run_id=None, cwd=None):
+    """The structured line about a timeout, with the way to recover what could not be finished."""
+    from policy import run_watch
+    recovery = None
+    if run_id and (not end.group_ended or settled.get("persistenceError")):
+        # With a stored marker and an ended group, nothing is left to signal.
+        kill = "" if end.group_ended and end.has_marker else " --kill"
+        place = "" if Path(cwd).resolve() == Path.cwd() else f" --cwd {shlex.quote(str(cwd))}"
+        recovery = f"python3 -B \"{Path(__file__).resolve()}\" abort-run --run-id {run_id}{kill}{place}"
+    elif not end.group_ended:
+        recovery = (f"Processes are left in group {pgid}. Inspect them with: "
+                    f"ps -A -o pid,ppid,pgid,command | awk '$3=={pgid}'")
+    dropped = output.settle()
+    output.told_loss()
+    output.notice("\n" + run_watch.report_line(
+        end.termination, end.watch, outcome=end.outcome, signals=end.signals, processes=end.processes,
+        tails=[run_watch.safe_tail(*tail) for tail in tails], confirmation=settled["stateConfirmation"],
+        error=settled.get("persistenceError"), dropped=dropped, recovery=recovery))
+    if recovery:
+        output.notice(f"Recovery: {recovery}\n")
+
+
+def _run_failure(exc):
+    return str(exc) if type(exc) is ValueError else type(exc).__name__
+
+
 def cmd_run(args, *, system=None, checkpoint=None):
-    checkpoint = checkpoint or (lambda name: None)
+    output = Output()
+    try:
+        return _run(args, output, system, checkpoint or (lambda name: None))
+    except RUN_ERRORS as exc:
+        output.report(f"t3-test-gate: {_run_failure(exc)}\n")
+        return 1
+    finally:
+        output.close()
+
+
+def _end_of_timed_out_run(output, end, settled, tails, *, metrics, tier, run_id, head, cwd, pgid):
+    """Report the timeout of a managed run, and for a final check also the diagnosis that it needs."""
+    from policy import run_watch
+    is_planning, elapsed = end.termination["planningBaseline"], end.termination["elapsedMs"]
+    scope = tier if tier in ("task-full", "repo-wide") or is_planning else "task-full"
+    if scope in ("focused", "task-full", "repo-wide"):
+        _emit_quality(metrics, event_id=_safe_event_id("baseline" if is_planning else "fail", head, scope, run_id),
+                      outcome="failed", scope=scope, duration_ms=elapsed)
+    _report_timeout(output, end, settled, tails, pgid=pgid, run_id=run_id, cwd=cwd)
+    what = f"on HEAD {head[:12]} ({end.termination['status']}, exit={run_watch.EXIT_CODE}, duration={elapsed}ms)"
+    if is_planning:
+        output.notice(f"\n[T3_TEST_GATE_PLANNING_BASELINE] A timeout ended this baseline {what}. Diagnostic only, no "
+                      "final verification recorded.\n")
+        return run_watch.EXIT_CODE
+    output.notice(f"\n[T3_TEST_GATE_FINAL_FAILURE] A timeout ended this {scope} run {what}.\n"
+                  + run_watch.guidance(end.termination, end.watch))
+    if end.group_ended:
+        output.notice("The final-gate lease of this run is revoked and a diagnosis is REQUIRED before the next "
+                      "unlock:\n"
+                      f"  python3 -B \"{Path(__file__).resolve()}\" record-failure-cause --category <category> "
+                      "--summary \"<what stopped the command>\" --prevention \"<how to prevent>\"\n")
+    return run_watch.EXIT_CODE
+
+
+def _run(args, output, system, checkpoint):
+    from policy import run_watch
     cmd_str, argv = _command_from_args(args)
     result = test_gate.evaluate_command(cmd_str, args.cwd)
     if not result["allowed"]:
@@ -240,9 +344,13 @@ def cmd_run(args, *, system=None, checkpoint=None):
                 outcome="blocked",
                 scope=result["tier"] if result["tier"] in ("focused", "task-full", "repo-wide") else None,
             )
-        sys.stderr.write(test_gate.format_block_message(result) + "\n")
+        output.notice(test_gate.format_block_message(result) + "\n")
         return BLOCK_EXIT_CODE
 
+    limits = test_gate.resolve_run_limits(args.cwd, result.get("context"), quiet=args.quiet_timeout,
+                                          wall=args.wall_timeout)
+    output.limit_wait(limits.quiet)
+    watch = run_watch.RunWatch(limits)
     tier = result.get("tier")
     ctx = result.get("context")
     gov_wts = result.get("governedWorktrees") or []
@@ -253,10 +361,10 @@ def cmd_run(args, *, system=None, checkpoint=None):
         and test_gate._lease_valid(ctx["state"]["testGate"], ctx["info"]["head"])[0]
     )
     if args.final_check and in_final_gate and result["stage"] == "stage1-planning":
-        sys.stderr.write("[T3_TEST_GATE_BLOCKED] Planning baselines cannot use --final-check.\n")
+        output.notice("[T3_TEST_GATE_BLOCKED] Planning baselines cannot use --final-check.\n")
         return BLOCK_EXIT_CODE
     if args.final_check and result.get("governed") and not in_final_gate:
-        sys.stderr.write(
+        output.notice(
             "[T3_TEST_GATE_BLOCKED] code=FINAL_CHECK_REQUIRES_ACTIVE_LEASE "
             "Reason: --final-check requires an active host final-gate lease on current HEAD; will not fall back to unmanaged execution.\n"
         )
@@ -272,7 +380,7 @@ def cmd_run(args, *, system=None, checkpoint=None):
 
     if managed_final:
         if len(gov_wts) > 1:
-            sys.stderr.write(
+            output.notice(
                 "[T3_TEST_GATE_BLOCKED] code=MULTI_WORKTREE_FINAL_RUN_FORBIDDEN "
                 "Reason: A final-gate run must target a single governed worktree per invocation.\n"
             )
@@ -280,7 +388,7 @@ def cmd_run(args, *, system=None, checkpoint=None):
         try:
             final_spec = test_gate.parse_final_gate_invocation(cmd_str, argv, args.cwd)
         except ValueError as exc:
-            sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
+            output.notice(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
             return BLOCK_EXIT_CODE
         suite_key = test_gate.suite_identity_hash(
             final_spec["cwd"], target_wt, final_spec["argv"], env_overrides=final_spec["env_overrides"]
@@ -304,69 +412,97 @@ def cmd_run(args, *, system=None, checkpoint=None):
                 evidence_kind=evidence["evidence_kind"],
                 system=system,
                 checkpoint=checkpoint,
+                watch=watch.snapshot(),
             )
             run_id = claim["runId"]
         except ValueError as exc:
-            sys.stderr.write(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
+            output.notice(f"[T3_TEST_GATE_BLOCKED] {exc}\n")
             return BLOCK_EXIT_CODE
         checkpoint("claimed")
+        if not limits.quiet and not limits.wall:
+            output.notice("[T3_TEST_GATE_WARNING] Both timeouts are disabled, so a command that hangs keeps this run "
+                          "and its build lock until somebody ends it.\n")
 
     notice = _record_builds(result, *((final_spec["exec_argv"], final_spec["exec_cwd"]) if managed_final else ()))
     if notice:
-        sys.stderr.write(notice + "\n")
+        output.notice(notice + "\n")
 
     started = time.monotonic()
     exec_rc = 127
-    spawn_failure_kind = None
-    pre_exec_usage_rejected = None
-    output_evidence_digest = None
+    end = group = publisher = None
+    run_res = {}
     duration_ms = 0
+
+    def attach(pgid):
+        nonlocal group
+        group = pgid
+        return not managed_final or _is_attached(target_wt, run_id, pgid, system, checkpoint)
+
+    def running():
+        nonlocal publisher
+        if managed_final:
+            publisher = test_gate.watch_publisher(target_wt, run_id, group, watch, output.notice, system=system)
+            publisher.start()
+        checkpoint("command-started")
+
+    def time_out(launch):
+        if publisher:
+            publisher.stop()
+        return test_gate.end_timed_out_run(
+            launch, watch, cwd=target_wt, run_id=run_id, evidence_kind=evidence.get("evidence_kind"),
+            is_planning=managed_final and result["stage"] == "stage1-planning", system=system, checkpoint=checkpoint,
+        )
+
     try:
-        if managed_final and final_spec is not None:
+        bash_bin = None if argv is not None else shutil.which("bash")
+        exec_argv = argv if argv is not None else [bash_bin or "/bin/sh", "-c", cmd_str]
+        if managed_final or limits.quiet or limits.wall:
             run_env = dict(os.environ)
-            run_env.update(final_spec["exec_env"])
+            if managed_final:
+                exec_argv = final_spec["exec_argv"]
+                run_env.update(final_spec["exec_env"])
             run_res = invocation_error.run_managed_with_tee(
-                final_spec["exec_argv"],
-                cwd=final_spec["exec_cwd"],
+                exec_argv,
+                cwd=final_spec["exec_cwd"] if managed_final else args.cwd,
                 env=run_env,
                 start_new_session=True,
-                runner=invocation_error.detect_runner(exec_argv=final_spec["exec_argv"]),
-                on_started=lambda pgid: _is_attached(target_wt, run_id, pgid, system, checkpoint),
-                on_running=lambda: checkpoint("command-started"),
+                runner=invocation_error.detect_runner(exec_argv=exec_argv) if managed_final else "wrapper",
+                on_started=attach,
+                on_running=running,
+                watch=watch,
+                on_timeout=time_out,
+                streams=(output.out, output.err),
             )
+            if publisher:
+                publisher.stop()
             if run_res.get("notStarted"):
                 test_gate.release_unstarted_run(target_wt, run_id=run_id)
-                sys.stderr.write(
+                output.notice(
                     f"[T3_TEST_GATE_NOT_STARTED] Run {run_id} could not be recorded, so nothing of the command ran. "
                     "The lease and its count are unchanged. Please retry the same command.\n"
                 )
                 return BLOCK_EXIT_CODE
             checkpoint("command-ended")
-            exec_rc = run_res["exitCode"]
-            duration_ms = run_res["durationMs"]
-            spawn_failure_kind = run_res["spawnFailureKind"]
-            pre_exec_usage_rejected = run_res["preExecUsageRejected"]
-            output_evidence_digest = run_res["outputEvidenceDigest"]
-        elif argv is not None:
-            proc = subprocess.run(argv, cwd=args.cwd, shell=False)
-            exec_rc = proc.returncode
-            duration_ms = max(0, int((time.monotonic() - started) * 1000))
+            exec_rc, duration_ms, end = run_res["exitCode"], run_res["durationMs"], run_res.get("timeout")
+            if not managed_final and run_res["spawnFailureKind"]:
+                exec_rc = 127
         else:
-            bash_bin = shutil.which("bash")
-            if bash_bin:
-                proc = subprocess.run([bash_bin, "-c", cmd_str], cwd=args.cwd, shell=False)
-            else:
-                proc = subprocess.run(cmd_str, cwd=args.cwd, shell=True)
-            exec_rc = proc.returncode
+            output.flush()
+            # Without any limit, the command keeps the terminal of the caller.
+            exec_rc = subprocess.run(exec_argv, cwd=args.cwd, shell=False).returncode
             duration_ms = max(0, int((time.monotonic() - started) * 1000))
     except OSError as exc:
-        sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
+        output.notice(f"t3-test-gate: failed to execute command: {exc}\n")
         exec_rc = 127
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
 
+    if end is not None and not managed_final:
+        _report_timeout(output, end, {"stateConfirmation": "not-applicable"}, run_res["tails"], pgid=group)
     if managed_final and run_id is not None:
         try:
-            settled = test_gate.settle_active_run(
+            settled = test_gate.settle_timed_out_run(
+                target_wt, run_id, end, run_res["outputEvidenceDigest"], system=system, checkpoint=checkpoint,
+            ) if end is not None else test_gate.settle_active_run(
                 target_wt,
                 run_id=run_id,
                 command=cmd_str,
@@ -375,33 +511,36 @@ def cmd_run(args, *, system=None, checkpoint=None):
                 exit_code=exec_rc,
                 duration_ms=duration_ms,
                 final_check=bool(args.final_check),
-                spawn_failure_kind=spawn_failure_kind,
-                pre_exec_usage_rejected=pre_exec_usage_rejected,
-                output_evidence_digest=output_evidence_digest,
+                spawn_failure_kind=run_res.get("spawnFailureKind"),
+                pre_exec_usage_rejected=run_res.get("preExecUsageRejected"),
+                output_evidence_digest=run_res.get("outputEvidenceDigest"),
                 before_save=lambda: checkpoint("settle-try"),
                 **evidence,
             )
         except test_gate.RunGoneError:
-            sys.stderr.write(f"\n[T3_TEST_GATE_RUN_CLEARED] The record of run {run_id} was cleared while its command ran "
-                             f"(exit={exec_rc}). Nothing was recorded. Run the command again if you need its result.\n")
+            output.report(f"\n[T3_TEST_GATE_RUN_CLEARED] The record of run {run_id} was cleared while its command ran "
+                          f"(exit={exec_rc}). Nothing was recorded. Run the command again if you need its result.\n")
             return BLOCK_EXIT_CODE
         if settled.get("cancelled"):
-            exit_code = _end_of_cancelled_run(target_wt, run_id, exec_rc, system)
+            exit_code = _end_of_cancelled_run(output, target_wt, run_id, exec_rc, system)
             checkpoint("settled")
             return exit_code
         checkpoint("settled")
+        if end is not None:
+            return _end_of_timed_out_run(output, end, settled, run_res["tails"], metrics=metrics, tier=tier,
+                                         run_id=run_id, head=result["head"], cwd=target_wt, pgid=group)
         if settled.get("planningBaseline"):
             if tier in ("focused", "task-full", "repo-wide"):
                 _emit_quality(metrics, event_id=_safe_event_id("baseline", result["head"], tier, run_id),
                               outcome="failed" if exec_rc else "ran", scope=tier, duration_ms=duration_ms)
-            sys.stderr.write(
+            output.report(
                 f"\n[T3_TEST_GATE_PLANNING_BASELINE] HEAD {result['head'][:12]} "
                 f"(exit={exec_rc}, duration={duration_ms}ms). Diagnostic only, no final verification recorded.\n"
             )
             if settled["drifted"]:
-                sys.stderr.write("[T3_TEST_GATE_DRIFT] HEAD or working tree changed. Discard this baseline.\n")
+                output.report("[T3_TEST_GATE_DRIFT] HEAD or working tree changed. Discard this baseline.\n")
             if exec_rc:
-                sys.stderr.write("Record baseline failures and owners in the task plan before implementation.\n")
+                output.report("Record baseline failures and owners in the task plan before implementation.\n")
             return exec_rc or (BLOCK_EXIT_CODE if settled["drifted"] else 0)
         if exec_rc != 0:
             obs_tier = tier if tier in ("task-full", "repo-wide") else "task-full"
@@ -412,7 +551,7 @@ def cmd_run(args, *, system=None, checkpoint=None):
                 scope=obs_tier,
                 duration_ms=duration_ms,
             )
-            sys.stderr.write(
+            output.report(
                 f"\n[T3_TEST_GATE_FINAL_FAILURE] Unexpected {obs_tier} failure on HEAD {result['head'][:12]} "
                 f"(exit={exec_rc}, duration={duration_ms}ms).\n"
                 "Because prior focused tests passed, final-gate lease has been revoked and root-cause diagnosis is REQUIRED.\n"
@@ -423,7 +562,7 @@ def cmd_run(args, *, system=None, checkpoint=None):
             )
             return exec_rc
         if settled.get("drifted"):
-            sys.stderr.write(f"\n[T3_TEST_GATE_DRIFT] {settled['reason']}\n")
+            output.report(f"\n[T3_TEST_GATE_DRIFT] {settled['reason']}\n")
             return BLOCK_EXIT_CODE
         if tier in ("task-full", "repo-wide"):
             _emit_quality(
@@ -466,6 +605,7 @@ def cmd_status(args):
         "verifiedFullRuns": tg["verifiedFullRuns"],
         "buildRuns": tg.get("buildRuns") or [],
         "cancelledRuns": tg.get("cancelledRuns") or [],
+        "timedOutRuns": tg.get("timedOutRuns") or [],
         "pause": tg.get("pause"),
         "pendingFailureDiagnosis": tg["pendingFailureDiagnosis"],
         "failureHistoryCount": len(tg["failureHistory"]),
@@ -618,6 +758,10 @@ def build_parser():
     c.add_argument("--cwd", default=os.getcwd())
     c.add_argument("--command", help="shell command string")
     c.add_argument("--final-check", action="store_true", help="Require active final-gate lease (never fall back to unmanaged execution)")
+    c.add_argument("--quiet-timeout", metavar="SECONDS",
+                   help="End the command after this time without output, 0..86400, 0 disables it (default 600)")
+    c.add_argument("--wall-timeout", metavar="SECONDS",
+                   help="End the command after this total time, 0..86400, 0 disables it (default 1800)")
     c.add_argument("cmd", nargs=argparse.REMAINDER)
 
     c = sub.add_parser("status", help="Show current governing test-gate status")
@@ -701,6 +845,5 @@ if __name__ == "__main__":
     try:
         parsed_args = build_parser().parse_args()
         sys.exit(DISPATCH[parsed_args.op](parsed_args))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
-        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
-        sys.exit("t3-test-gate: " + reason)
+    except RUN_ERRORS as exc:
+        sys.exit("t3-test-gate: " + _run_failure(exc))

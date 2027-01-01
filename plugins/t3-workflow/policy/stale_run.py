@@ -2,6 +2,9 @@
 
 The intent `activeRun.cancel` orders the race with the end of the command. If it is committed first, the run counts as
 cancelled whatever its command does afterwards. If the settlement is committed first, the real result stays.
+
+The marker `activeRun.watch.termination` is the intent of a timeout. A run has at most one of the two, and every write
+checks this inside its CAS. Whoever finds the marker settles the timeout and never cancels or clears the run.
 """
 from collections import namedtuple
 import os
@@ -19,6 +22,8 @@ KILL_SECONDS = 1.0
 POLL_SECONDS = 0.05
 # What a wait for somebody else leaves of the time limit for the own write.
 CLOSE_SECONDS = 1.0
+# What a living runner gets to settle its own timeout.
+GRACE_SECONDS = 2.0
 CANCELLED_HISTORY = 20
 # `cancel.leaseRevision` of an intent that names no lease. Every issued lease has a higher revision. A null names a
 # lease of an older version, which has no revision.
@@ -32,6 +37,7 @@ SETTLED = "settled"          # The run ended by itself first and its real result
 CLEARED = "cleared"          # The record had no living process and was removed without a signal.
 RETAINED = "retained"        # No proof of ownership. Neither an intent nor a signal, the record stays.
 INCOMPLETE = "incomplete"    # The time limit ended. The intent stays and the next caller continues.
+ALIVE = "alive"              # Only without the right to signal: the group lives, and nothing was changed.
 
 # How a cancelled run ended. An executor that finds an earlier intent and an empty group cannot know whether a signal
 # was sent. It records TERMINATED, so the death of the first executor leaves no trace in the record.
@@ -46,13 +52,38 @@ class Expired(ValueError):
     """The time limit of the operation has ended."""
 
 
-class Gate:
-    """The testGate of one worktree under one time limit, which also limits the wait for the state lock."""
+class Limit:
+    """One time limit and the processes that are observed under it."""
 
-    def __init__(self, cwd, seconds, system=None, checkpoint=None):
+    def __init__(self, seconds, system=None, checkpoint=None):
         self.system = system or process_identity.SYSTEM
         self.deadline = self.system.monotonic() + seconds
         self.checkpoint = checkpoint or (lambda name: None)
+
+    def remaining(self):
+        return self.deadline - self.system.monotonic()
+
+    def require_time(self):
+        if self.remaining() <= 0:
+            raise Expired("the time limit ended")
+
+    def pause(self):
+        self.require_time()
+        self.system.sleep(POLL_SECONDS)
+
+    def observe(self, run, members=None):
+        """Observe the run. By default with the members of its intent, which prove a group without its leader."""
+        self.require_time()
+        if members is None:
+            members = _members(run)
+        return process_identity.observe(run, members=members, system=self.system, timeout=self.remaining())
+
+
+class Gate(Limit):
+    """The testGate of one worktree under one time limit, which also limits the wait for the state lock."""
+
+    def __init__(self, cwd, seconds, system=None, checkpoint=None):
+        super().__init__(seconds, system, checkpoint)
         # Why the run is only waited for. An expired wait has decided nothing.
         self.waits_for = None
         try:
@@ -65,17 +96,6 @@ class Gate:
         if found.returncode or len(lines) != 2:
             raise ValueError("no Git worktree at this path")
         self.worktree, self.git_dir = Path(lines[0]).resolve(), Path(lines[1]).resolve()
-
-    def remaining(self):
-        return self.deadline - self.system.monotonic()
-
-    def require_time(self):
-        if self.remaining() <= 0:
-            raise Expired("the time limit ended")
-
-    def pause(self):
-        self.require_time()
-        self.system.sleep(POLL_SECONDS)
 
     def read(self):
         """A private copy of the stored testGate, or None without an active workflow."""
@@ -116,13 +136,6 @@ class Gate:
             if test_gate.LOCK_IS_BUSY in str(exc) or self.remaining() <= 0:
                 raise Expired("the state lock is busy") from None
             raise
-
-    def observe(self, run, members=None):
-        """Observe the run. By default with the members of its intent, which prove a group without its leader."""
-        self.require_time()
-        if members is None:
-            members = _members(run) if run.get("cancel") else ()
-        return process_identity.observe(run, members=members, system=self.system, timeout=self.remaining())
 
 
 # ---- lease rules ----
@@ -214,8 +227,15 @@ def close_run(cwd, run_id, *, seconds=CANCEL_SECONDS, system=None, checkpoint=No
 
 
 # ---- cancellation ----
+def has_termination_marker(run):
+    """Whether a timeout of this run has won. Its end then belongs to the settlement of the timeout."""
+    return isinstance(run, dict) and bool((run.get("watch") or {}).get("termination"))
+
+
 def _members(run):
-    return tuple((row["pid"], row["start"]) for row in run["cancel"]["members"])
+    """The witnesses that the cancellation or the timeout of this run has recorded."""
+    intent = run.get("cancel") or (run.get("watch") or {}).get("termination") or {}
+    return tuple((row["pid"], row["start"]) for row in intent.get("members") or ())
 
 
 def _write_intent(gate, run_id, reason, members, lease):
@@ -226,7 +246,7 @@ def _write_intent(gate, run_id, reason, members, lease):
 
     def change(stored):
         run = _active(stored, run_id)
-        if run is None or run.get("cancel"):
+        if run is None or run.get("cancel") or has_termination_marker(run):
             return None
         if reason == OPERATOR_ABORT:
             lease_revision = lease.get("issuedRevision") if lease else NO_LEASE
@@ -243,39 +263,56 @@ def _write_intent(gate, run_id, reason, members, lease):
 def _clear(gate, run_id, name):
     def change(stored):
         run = _active(stored, run_id)
-        if run is None or run.get("cancel"):
+        if run is None or run.get("cancel") or has_termination_marker(run):
             return None
         stored["activeRun"] = None
         return True
     return gate.write(change, name)
 
 
-def _signal(gate, run, signum, members, seconds):
+def _signal(gate, run, signum, members, seconds, own_child, sent):
     """Send one verified signal and wait for the end of the group. Returns the last observation and known members."""
     gate.require_time()
     seen = process_identity.signal_group(run, signum, members=members, system=gate.system, timeout=gate.remaining())
-    has_signalled = seen.status == OWNED_LIVE
+    if seen.status == OWNED_LIVE:
+        sent.append(signum.name)
+    elif own_child and not seen.group_ended:
+        own_child(signum)
+        sent.append(signum.name)
     until = gate.system.monotonic() + seconds
     while not seen.group_ended and gate.system.monotonic() < until:
         members = seen.members or members
         gate.pause()
         seen = gate.observe(run, members)
-    return seen, seen.members or members, has_signalled
+    return seen, seen.members or members
+
+
+def end_group(gate, run, members, sent, *, own_child=None):
+    """SIGTERM, a moment, SIGKILL and a moment for a recorded group. Returns the last observation and known members.
+    The list `sent` gets the name of each signal, also when the time limit ends this early.
+
+    Each signal needs a new proof of ownership. Only a run without a record can pass `own_child(signum)`. It signals the
+    group of a direct child that is not reaped yet, whose ID therefore cannot belong to somebody else."""
+    # Half of the time at most, so that a short limit still reaches the second signal.
+    seen, members = _signal(gate, run, signal.SIGTERM, members, min(TERM_SECONDS, max(gate.remaining(), 0) / 2),
+                            own_child, sent)
+    gate.checkpoint("terminated")
+    if not seen.group_ended:
+        seen, members = _signal(gate, run, signal.SIGKILL, members, min(KILL_SECONDS, max(gate.remaining(), 0)),
+                                own_child, sent)
+        gate.checkpoint("killed")
+    return seen, members
+
+
+def outcome_of(sent, unsignalled=ENDED):
+    return KILLED if "SIGKILL" in sent else TERMINATED if sent else unsignalled
 
 
 def _escalate(gate, run, is_own):
     """End the group of a run with a committed intent and close the run."""
-    run_id, members = run["runId"], _members(run)
-    # Half of the time at most, so that a short limit still reaches the second signal.
-    seen, members, has_signalled = _signal(gate, run, signal.SIGTERM, members,
-                                           min(TERM_SECONDS, max(gate.remaining(), 0) / 2))
-    gate.checkpoint("terminated")
-    outcome = TERMINATED if has_signalled or not is_own else ENDED
-    if not seen.group_ended:
-        seen, members, has_signalled = _signal(gate, run, signal.SIGKILL, members,
-                                               min(KILL_SECONDS, max(gate.remaining(), 0)))
-        gate.checkpoint("killed")
-        outcome = KILLED if has_signalled else outcome
+    run_id, sent = run["runId"], []
+    seen, _ = end_group(gate, run, _members(run), sent)
+    outcome = outcome_of(sent, ENDED if is_own else TERMINATED)
     if not seen.group_ended:
         return (INCOMPLETE if seen.status == OWNED_LIVE else RETAINED), seen.reason
     if _close(gate, run_id, outcome):
@@ -283,7 +320,71 @@ def _escalate(gate, run, is_own):
     return INCOMPLETE, "the run could not be closed"
 
 
-def _cancel(gate, run_id, reason, start):
+def _settle_timeout(gate, run_id, outcome):
+    """Record the timeout of a marked run whose group has ended. The output of the command is not known here."""
+    from policy import test_gate
+
+    def change(stored):
+        run = _active(stored, run_id)
+        if run is None or run.get("cancel") or not has_termination_marker(run):
+            return None
+        test_gate.record_timeout(stored, run, outcome)
+        return True
+
+    return gate.write(change, "timeout-try")
+
+
+def _mark_incomplete(gate, run_id, members):
+    def change(stored):
+        run = _active(stored, run_id)
+        if run is None or run.get("cancel") or not has_termination_marker(run):
+            return None
+        run["watch"]["termination"].update(
+            phase=INCOMPLETE, members=[{"pid": pid, "start": start} for pid, start in members])
+        return True
+
+    gate.write(change, "timeout-try")
+
+
+def recover_marked_timeout(gate, run_id, *, allow_signal):
+    """Settle a run whose timeout has won, for a runner that did not do it itself. Returns (status, reason).
+
+    With allow_signal=False nothing is signalled, and only a group that has ended is settled."""
+    outcome, settle_at = TERMINATED, None
+    while True:
+        run = _active(gate.read(), run_id)
+        if run is None or not has_termination_marker(run):
+            return SETTLED, "the run has settled by itself"
+        seen = gate.observe(run)
+        gate.waits_for = seen.reason if seen.is_pending and not seen.group_ended else None
+        if seen.group_ended:
+            now = gate.system.monotonic()
+            # A living runner knows the output as well, so it gets a moment to settle by itself.
+            is_waiting = run["watch"]["termination"]["phase"] == "terminating" and seen.status != PROVEN_GONE
+            if settle_at is None:
+                settle_at = min(now + GRACE_SECONDS, gate.deadline - CLOSE_SECONDS)
+            if is_waiting and now < settle_at:
+                gate.pause()
+            elif _settle_timeout(gate, run_id, outcome):
+                return SETTLED, "its timeout is recorded"
+            else:
+                gate.pause()
+        elif seen.status == OWNED_LIVE:
+            if not allow_signal:
+                return ALIVE, seen.reason
+            sent = []
+            seen, members = end_group(gate, run, _members(run) or seen.members, sent)
+            outcome = outcome_of(sent, TERMINATED)
+            if not seen.group_ended:
+                _mark_incomplete(gate, run_id, members)
+                return (INCOMPLETE if seen.status == OWNED_LIVE else RETAINED), seen.reason
+        elif allow_signal and seen.is_pending:
+            gate.pause()
+        else:
+            return RETAINED, seen.reason
+
+
+def _cancel(gate, run_id, reason, start, allow_signal):
     is_own = False
     while True:
         stored = gate.read() or {}
@@ -292,9 +393,17 @@ def _cancel(gate, run_id, reason, start):
         if run is None:
             return ((CANCELLED, "the run was cancelled") if _is_cancelled(stored, run_id)
                     else (SETTLED, "the run has settled by itself"))
-        if run.get("cancel"):
+        if run.get("cancel") and allow_signal:
             return _escalate(gate, run, is_own)
+        if has_termination_marker(run) and not run.get("cancel"):
+            return recover_marked_timeout(gate, run_id, allow_signal=allow_signal)
         seen = gate.observe(run)
+        if run.get("cancel") or not allow_signal and seen.status == OWNED_LIVE:
+            if not seen.group_ended:
+                return (ALIVE if seen.status == OWNED_LIVE else RETAINED), seen.reason
+            if _close(gate, run_id, TERMINATED):
+                return CANCELLED, "the process group has ended"
+            return INCOMPLETE, "the run could not be closed"
         gate.checkpoint("observed")
         gate.waits_for = seen.reason if seen.is_pending else None
         if seen.status == OWNED_LIVE:
@@ -306,21 +415,25 @@ def _cancel(gate, run_id, reason, start):
                 return RETAINED, "a recorded ID belongs to another process now"
             if _clear(gate, run_id, "close-try"):
                 return CLEARED, seen.reason
+            gate.pause()  # The run has changed since the observation.
         elif not seen.is_pending:
             return RETAINED, seen.reason
         else:
             gate.pause()
 
 
-def cancel_run(cwd, run_id, reason, *, start=None, seconds=CANCEL_SECONDS, system=None, checkpoint=None):
+def cancel_run(cwd, run_id, reason, *, start=None, seconds=CANCEL_SECONDS, system=None, checkpoint=None,
+               allow_signal=True):
     """End one recorded run. Returns {"status", "runId", "reason"} and never raises for a refusal.
+
+    With allow_signal=False no process gets a signal, and only a run whose group has ended is closed or settled.
 
     `start` is the testGate on which an OPERATOR_ABORT was decided, by default the one that this call reads first. The
     abort revokes the lease in it and no later one. Other reasons go by the run."""
     gate = None
     try:
         gate = Gate(cwd, seconds, system, checkpoint)
-        status, text = _cancel(gate, run_id, reason, start)
+        status, text = _cancel(gate, run_id, reason, start, allow_signal)
     except (ValueError, OSError) as exc:
         waits_for = gate and gate.waits_for
         status, text = (RETAINED, waits_for) if waits_for else (INCOMPLETE, str(exc) or type(exc).__name__)
@@ -341,6 +454,11 @@ def older_run(run, head, *, refuses_same_state=True, keeps_dead=True, system=Non
     if not isinstance(run, dict):
         return None
     is_same_state = run.get("headSha") == head
+    if has_termination_marker(run) and not run.get("cancel"):
+        # It is never dead or replaced before its timeout is recorded.
+        if is_same_state:
+            raise run_in_progress(run, "its timeout is not settled yet")
+        return OlderRun(run)
     if is_same_state and not refuses_same_state:
         return None
     if run.get("cancel"):

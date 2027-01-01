@@ -375,6 +375,20 @@ run_state_perl() {
       fail2("$w out of safe integer range (got '\''$raw'\'')") if length($raw) > 16;
       return int($raw);
     };
+    # The exact range of the schema: 0..2**53-1. Sixteen digits compare as text, so no number is rounded first.
+    my $req_safe_nonneg_int = sub {
+      my ($n, $w) = @_;
+      $req_nonneg_int->($n, $w);
+      my $raw = $n->[1];
+      fail2("$w out of safe integer range (got '\''$raw'\'')") if length($raw) == 16 && $raw gt "9007199254740991";
+      return int($raw);
+    };
+    my $req_safe_pos_int = sub {
+      my ($n, $w) = @_;
+      my $v = $req_safe_nonneg_int->($n, $w);
+      fail2("$w must be >= 1 (got '\''$v'\'')") if $v < 1;
+      return $v;
+    };
     my $req_sha = sub {
       my ($n, $w) = @_;
       my $s = $req_str->($n, $w);
@@ -585,12 +599,75 @@ run_state_perl() {
       fail2("invalid $w.evidenceKind '\''$k'\''") unless $k =~ /\A(?:build|verification)\z/;
     };
 
+    # A word of a closed list, as in an enum of the schema.
+    my $req_word = sub {
+      my ($n, $w, @words) = @_;
+      my $s = $req_str->($n, $w);
+      fail2("invalid $w '\''$s'\''") unless grep { $_ eq $s } @words;
+      return $s;
+    };
+    my @TG_TIMEOUT_STATUS = qw(stalled timed_out);
+    my @TG_ACTIVITY = qw(running lock-wait);
+    my @TG_GROUP_OUTCOME = qw(terminated killed ended);
+    # The type of each key that watch, termination, timeout and timedOutRuns share follows from its name.
+    my $req_timeout_fields = sub {
+      my ($h, $w) = @_;
+      for my $k (grep { exists $h->{$_} } qw(quietTimeoutSeconds wallTimeoutSeconds)) {
+        fail2("$w.$k must be 0..86400") if $req_safe_nonneg_int->($h->{$k}, "$w.$k") > 86400;
+      }
+      $req_word->($h->{$_}, "$w.$_", qw(cli env user-project repository user-default default))
+        for grep { exists $h->{$_} } qw(quietSource wallSource);
+      $req_word->($h->{$_}, "$w.$_", @TG_ACTIVITY) for grep { exists $h->{$_} } qw(activity activityAtTrigger);
+      $req_word->($h->{$_}, "$w.$_", @TG_TIMEOUT_STATUS) for grep { exists $h->{$_} } qw(status timeoutStatus);
+      $req_word->($h->{groupOutcome}, "$w.groupOutcome", @TG_GROUP_OUTCOME) if exists $h->{groupOutcome};
+      $req_bool->($h->{$_}, "$w.$_") for grep { exists $h->{$_} } qw(progressAfterLastLockWait planningBaseline);
+      $req_safe_nonneg_int->($h->{$_}, "$w.$_")
+        for grep { exists $h->{$_} } qw(elapsedMs quietMs lockWaitProtectedMs lockWaitedSeconds holderStalledCount);
+      $req_safe_pos_int->($h->{lastHolderStalledPid}, "$w.lastHolderStalledPid") if exists $h->{lastHolderStalledPid};
+      $req_nonempty_str->($h->{$_}, "$w.$_")
+        for grep { exists $h->{$_} } qw(triggeredAt endedAt executionStartedAt lastOutputAt lastProgressAt lastLockWaitAt
+                                        lockWaitExpiresAt lastHolderStalledAt);
+    };
+    my $req_watch = sub {
+      my ($ar, $w) = @_;
+      my $wt = $req_obj_keys->($ar->{watch}, $w,
+        [qw(quietTimeoutSeconds wallTimeoutSeconds quietSource wallSource activity lockWaitProtectedMs progressAfterLastLockWait)],
+        [qw(executionStartedAt lastOutputAt lastProgressAt lastLockWaitAt lockWaitExpiresAt lockWaitedSeconds
+            lastHolderStalledAt holderStalledCount lastHolderStalledPid termination)]);
+      $req_timeout_fields->($wt, $w);
+      return unless exists $wt->{termination};
+      my $tw = "$w.termination";
+      my $tm = $req_obj_keys->($wt->{termination}, $tw,
+        [qw(status triggeredAt elapsedMs quietMs lockWaitProtectedMs activityAtTrigger progressAfterLastLockWait phase
+            evidenceKind planningBaseline members)]);
+      $req_timeout_fields->($tm, $tw);
+      $req_word->($tm->{phase}, "$tw.phase", qw(terminating incomplete));
+      $req_evidence_kind->($tm, $tw);
+      fail2("$tw.members must be an array (<=64)") unless $tm->{members}[0] eq "arr" && @{$tm->{members}[1]} <= 64;
+      for my $i (0 .. $#{$tm->{members}[1]}) {
+        my $mb = $req_obj_keys->($tm->{members}[1][$i], "$tw.members[$i]", [qw(pid start)]);
+        $req_safe_pos_int->($mb->{pid}, "$tw.members[$i].pid");
+        $req_nonempty_str->($mb->{start}, "$tw.members[$i].start");
+      }
+    };
+    # The optional timeout of a diagnosis.
+    my $req_timeout = sub {
+      my ($rec, $w) = @_;
+      $req_word->($rec->{timeoutStatus}, "$w.timeoutStatus", @TG_TIMEOUT_STATUS) if exists $rec->{timeoutStatus};
+      return unless exists $rec->{timeout};
+      my $to = $req_obj_keys->($rec->{timeout}, "$w.timeout",
+        [qw(quietTimeoutSeconds wallTimeoutSeconds quietSource wallSource triggeredAt elapsedMs quietMs lockWaitProtectedMs
+            activityAtTrigger progressAfterLastLockWait groupOutcome)],
+        [qw(lastLockWaitAt lockWaitedSeconds lastHolderStalledAt holderStalledCount lastHolderStalledPid)]);
+      $req_timeout_fields->($to, "$w.timeout");
+    };
+
     my $validate_test_gate_ast = sub {
       my ($n, $w) = @_;
       fail2("$w must be a JSON object") unless defined($n) && $n->[0] eq "obj";
       my $h = $n->[1];
       my @req_k = qw(scope lease verifiedFullRuns pendingFailureDiagnosis failureHistory overrides blockedCount);
-      my %allowed = map { $_ => 1 } (@req_k, qw(activeRun revision buildRuns cancelledRuns pause));
+      my %allowed = map { $_ => 1 } (@req_k, qw(activeRun revision buildRuns cancelledRuns timedOutRuns pause));
       for my $k (@req_k) { fail2("$w.$k is required") unless exists $h->{$k}; }
       for my $k (keys %$h) { fail2("unknown key $w.$k") unless $allowed{$k}; }
       $h->{activeRun} = $NULL->() unless exists $h->{activeRun};
@@ -618,7 +695,7 @@ run_state_perl() {
         $ar->{pgid} = $N->(0) unless exists $ar->{pgid};
         $ar->{suiteKey} = $ar->{commandHash} if !exists $ar->{suiteKey} && exists $ar->{commandHash};
         $req_obj_keys->($h->{activeRun}, "$w.activeRun", [qw(runId pid pgid headSha treeHash tier suiteKey commandHash commandSummary startedAt)],
-          [qw(issuedRevision runnerStart groupStart cancel)]);
+          [qw(issuedRevision runnerStart groupStart cancel watch)]);
         $req_nonempty_str->($ar->{runId}, "$w.activeRun.runId");
         $req_nonneg_int->($ar->{pid}, "$w.activeRun.pid");
         $req_nonneg_int->($ar->{pgid}, "$w.activeRun.pgid");
@@ -646,6 +723,7 @@ run_state_perl() {
             $req_nonempty_str->($mb->{start}, "$cw.members[$i].start");
           }
         }
+        $req_watch->($ar, "$w.activeRun.watch") if exists $ar->{watch};
       }
       if (exists $h->{pause}) {
         my $ps = $req_obj_keys->($h->{pause}, "$w.pause", [qw(state request slot holderPid holderStart revision)]);
@@ -678,6 +756,22 @@ run_state_perl() {
           $req_nonempty_str->($xr->{$_}, "$xw.$_") for qw(requestedAt endedAt);
         }
       }
+      if (exists $h->{timedOutRuns}) {
+        fail2("$w.timedOutRuns must be an array (<=20)") unless $h->{timedOutRuns}[0] eq "arr" && @{$h->{timedOutRuns}[1]} <= 20;
+        my %seen_run;
+        for my $i (0 .. $#{$h->{timedOutRuns}[1]}) {
+          my $xw = "$w.timedOutRuns[$i]";
+          my $xr = $req_obj_keys->($h->{timedOutRuns}[1][$i], $xw,
+            [qw(runId headSha treeHash commandSummary timeoutStatus activityAtTrigger progressAfterLastLockWait elapsedMs quietMs
+                lockWaitProtectedMs groupOutcome planningBaseline triggeredAt endedAt)],
+            [qw(lastHolderStalledPid holderStalledCount)]);
+          my $id = $req_nonempty_str->($xr->{runId}, "$xw.runId");
+          fail2("duplicate $xw.runId") if $seen_run{$id}++;
+          $req_sha->($xr->{$_}, "$xw.$_") for qw(headSha treeHash);
+          $req_str->($xr->{commandSummary}, "$xw.commandSummary");
+          $req_timeout_fields->($xr, $xw);
+        }
+      }
       fail2("$w.verifiedFullRuns must be array") unless $h->{verifiedFullRuns}[0] eq "arr";
       fail2("$w.buildRuns must be array") if exists $h->{buildRuns} && $h->{buildRuns}[0] ne "arr";
       for my $item (map { my $k = $_; map { [$k, $_] } 0 .. $#{$h->{$k}[1]} } grep { exists $h->{$_} } qw(verifiedFullRuns buildRuns)) {
@@ -706,7 +800,7 @@ run_state_perl() {
       if ($h->{pendingFailureDiagnosis}[0] ne "null") {
         my $pf = $req_obj_keys->($h->{pendingFailureDiagnosis}, "$w.pendingFailureDiagnosis",
           [qw(headSha tier commandHash commandSummary exitCode durationMs failedAt diagnosisRequired)],
-          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest evidenceKind)]);
+          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest evidenceKind timeoutStatus timeout)]);
         $req_sha->($pf->{headSha}, "$w.pendingFailureDiagnosis.headSha");
         my $tr = $req_str->($pf->{tier}, "$w.pendingFailureDiagnosis.tier");
         fail2("invalid $w.pendingFailureDiagnosis.tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
@@ -723,6 +817,7 @@ run_state_perl() {
         $req_bool->($pf->{preExecUsageRejected}, "$w.pendingFailureDiagnosis.preExecUsageRejected") if exists $pf->{preExecUsageRejected};
         $req_str->($pf->{outputEvidenceDigest}, "$w.pendingFailureDiagnosis.outputEvidenceDigest") if exists $pf->{outputEvidenceDigest};
         $req_evidence_kind->($pf, "$w.pendingFailureDiagnosis");
+        $req_timeout->($pf, "$w.pendingFailureDiagnosis");
         $req_nonempty_str->($pf->{commandHash}, "$w.pendingFailureDiagnosis.commandHash");
         $req_str->($pf->{commandSummary}, "$w.pendingFailureDiagnosis.commandSummary");
         $req_pos_int->($pf->{exitCode}, "$w.pendingFailureDiagnosis.exitCode");
@@ -734,7 +829,7 @@ run_state_perl() {
       for my $i (0 .. $#{$h->{failureHistory}[1]}) {
         my $fh = $req_obj_keys->($h->{failureHistory}[1][$i], "$w.failureHistory[$i]",
           [qw(headSha tier commandHash exitCode durationMs failedAt causeCategory summary preventionHint diagnosedAt)],
-          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest correctedCommandHash correctedTier reclassificationEvidenceSha256 evidenceKind)]);
+          [qw(actualTier gateRevision runId spawnFailureKind preExecUsageRejected outputEvidenceDigest correctedCommandHash correctedTier reclassificationEvidenceSha256 evidenceKind timeoutStatus timeout)]);
         $req_sha->($fh->{headSha}, "$w.failureHistory[$i].headSha");
         my $tr = $req_str->($fh->{tier}, "$w.failureHistory[$i].tier");
         fail2("invalid $w.failureHistory[$i].tier '\''$tr'\''") unless $VALID_TG_TIER{$tr};
@@ -751,6 +846,7 @@ run_state_perl() {
         $req_bool->($fh->{preExecUsageRejected}, "$w.failureHistory[$i].preExecUsageRejected") if exists $fh->{preExecUsageRejected};
         $req_str->($fh->{outputEvidenceDigest}, "$w.failureHistory[$i].outputEvidenceDigest") if exists $fh->{outputEvidenceDigest};
         $req_evidence_kind->($fh, "$w.failureHistory[$i]");
+        $req_timeout->($fh, "$w.failureHistory[$i]");
         $req_nonempty_str->($fh->{correctedCommandHash}, "$w.failureHistory[$i].correctedCommandHash") if exists $fh->{correctedCommandHash};
         if (exists $fh->{correctedTier}) {
           my $ct = $req_str->($fh->{correctedTier}, "$w.failureHistory[$i].correctedTier");
@@ -1928,6 +2024,9 @@ run_state_perl() {
         my $active_del = scalar(grep { $_->[1]{terminalState}[1] eq "active" } @{$ast->[1]{ownership}[1]{allDelegates}[1]});
         fail2("refusing reset while $active_del active delegate(s) remain (pass --force to override)")
           if $active_del > 0;
+        # The active run can be the only record of a live process group or of a timeout that nobody has settled yet.
+        fail2("refusing reset while testGate.activeRun is not settled (end it with t3-test-gate.py abort-run --kill, or pass --force to override)")
+          if exists $ast->[1]{testGate} && $ast->[1]{testGate}[1]{activeRun}[0] ne "null";
       }
       exit 0;
     }

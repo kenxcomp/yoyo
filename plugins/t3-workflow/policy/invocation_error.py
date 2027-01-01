@@ -23,6 +23,7 @@ CODE_DEFECT_CAUSES = frozenset({"focused-scope-gap", "cross-module-regression", 
 MAX_CHAIN_DEPTH = 8
 MAX_CAPTURE_CHUNK = 2048
 MAX_PRE_EXEC_DURATION_MS = 10_000
+TIMEOUT_EXIT_CODE = 124
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._\-+/=]+"),
@@ -715,10 +716,10 @@ def _orders(exec_argv, env):
     return len(data).to_bytes(8, "big") + data
 
 
-def _spawn_failure(exc, started, runner):
+def _spawn_failure(exc, started, runner, err):
     kind, exit_code = (("exec-not-found", 127) if isinstance(exc, FileNotFoundError)
                        else ("exec-permission", 126) if isinstance(exc, PermissionError) else ("exec-os-error", 127))
-    sys.stderr.write(f"t3-test-gate: failed to execute command: {exc}\n")
+    err.write(f"t3-test-gate: failed to execute command: {exc}\n")
     duration_ms = max(0, int((time.monotonic() - started) * 1000))
     evidence = analyze_pre_exec_evidence("", str(exc), exit_code=exit_code, duration_ms=duration_ms,
                                          spawn_failure_kind=kind, runner=runner)
@@ -745,6 +746,29 @@ def _wait_for_end(pid):
         except ProcessLookupError:
             return  # It has ended already.
         queue.control(None, 1)
+
+
+def _has_ended(pid, seconds):
+    """Wait at most `seconds` for the end of this child, and leave its exit status unread."""
+    if hasattr(select, "kqueue"):
+        with contextlib.closing(select.kqueue()) as queue:
+            try:
+                queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+            except ProcessLookupError:
+                return True
+            return bool(queue.control(None, 1, max(0.0, seconds)))
+    until, pause = time.monotonic() + seconds, 0.001
+    while True:
+        try:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                return True
+        except ChildProcessError:
+            return True
+        left = until - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, 0.05)
 
 
 class _Launch:
@@ -775,19 +799,40 @@ class _Launch:
                 setattr(self, name, None)
                 os.close(fd)
 
-    def start(self, orders):
-        """Let the launcher become the command. Returns the error number of a failed start, else None."""
+    def start(self, orders, watch=None):
+        """Let the launcher become the command. Returns the error number of a failed start, else None.
+
+        With a watch, a deadline also ends the wait for the launcher. The supervisor then finds it expired."""
+        if watch is not None:
+            os.set_blocking(self._orders, False)  # Only this side of a private pipe.
         try:
-            _write_all(self._orders, orders)
+            while orders:
+                if not self._is_ready(watch, [], [self._orders]):
+                    return None
+                orders = orders[os.write(self._orders, orders):]
         except BrokenPipeError:
             # A signal ended the launcher. The exit status tells it.
             pass
         fd, self._orders = self._orders, None
         os.close(fd)
         code = b""
-        while chunk := os.read(self._failure, 16):
+        while self._is_ready(watch, [self._failure], []):
+            chunk = os.read(self._failure, 16)
+            if not chunk:
+                break
             code += chunk
         return int(code) if code else None
+
+    @staticmethod
+    def _is_ready(watch, readable, writable):
+        """Wait for a private pipe. False when a deadline of the watch came first."""
+        while watch is not None:
+            left = watch.remaining()
+            if any(select.select(readable, writable, [], left)):
+                return True
+            if watch.expired():
+                return False
+        return True
 
     def forward(self, signum, _frame=None):
         # No subprocess and no lock, because this runs in a signal handler. After the exit status is read, another
@@ -797,6 +842,10 @@ class _Launch:
                 os.killpg(self.proc.pid, signum)
             except OSError:
                 pass
+
+    def has_ended(self, seconds=0.0):
+        """Whether the command has ended within this time. It stays unreaped, so its ID still belongs to it."""
+        return self._is_reaped or self.proc.returncode is not None or _has_ended(self.proc.pid, seconds)
 
     def wait(self):
         # `forward` stops before the exit status is read, because the ID is free after that.
@@ -813,19 +862,30 @@ class _Launch:
         self.proc.stderr.close()
 
 
-def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None, on_running=None):
+def _forwarded_signals():
+    """A hangup of the terminal does not reach the session of the command by itself. Under nohup it must not."""
+    hangup = (signal.SIGHUP,) if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN else ()
+    return (signal.SIGTERM, signal.SIGINT, *hangup)
+
+
+def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_session=True, runner=None, on_running=None,
+                         watch=None, on_timeout=None, streams=None):
     """Run managed command with shell=False, live unbuffered terminal streaming (C27), and runner-scoped O(1)-memory analysis (C11, C20).
 
     The command starts only after `on_started(pgid)` has returned. With the result False nothing of it runs, and the
-    result has `notStarted`. `on_running()` is called when the command has started."""
+    result has `notStarted`. `on_running()` is called when the command has started.
+
+    With a `watch`, `on_timeout(launch)` ends the group of a command that has reached a deadline. Its return value is
+    then the `timeout` of the result. `streams` replaces stdout and stderr with writers of bytes."""
+    out, err = streams or (getattr(sys.stdout, "buffer", sys.stdout), sys.stderr)
     started = time.monotonic()
     runner = runner or detect_runner(exec_argv=exec_argv)
     orders = _orders(exec_argv, env)
     try:
         launch = _Launch(cwd, start_new_session)
     except OSError as exc:
-        return _spawn_failure(exc, started, runner)
-    previous = {signum: signal.signal(signum, launch.forward) for signum in (signal.SIGTERM, signal.SIGINT)}
+        return _spawn_failure(exc, started, runner, err)
+    previous = {signum: signal.signal(signum, launch.forward) for signum in _forwarded_signals()}
 
     def restore_signals():
         while previous:
@@ -837,24 +897,41 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
             evidence = analyze_pre_exec_evidence("", "", exit_code=1, duration_ms=0, runner="wrapper")
             return {"exitCode": 1, "durationMs": 0, **evidence, "notStarted": True}
         started = time.monotonic()
-        code = launch.start(orders)
+        if watch is not None:
+            watch.start()
+        code = launch.start(orders, watch)
         if code is not None:
             launch.discard()
-            return _spawn_failure(OSError(code, os.strerror(code), exec_argv[0]), started, runner)
-        return _tee(launch, started, runner, on_running, restore_signals)
+            return _spawn_failure(OSError(code, os.strerror(code), exec_argv[0]), started, runner, err)
+        return _tee(launch, started, runner, on_running, restore_signals, (out, getattr(err, "buffer", err)), watch,
+                    on_timeout)
     finally:
         # After an exception the launcher still waits. This ends it without a start.
         launch.close()
         restore_signals()
 
 
-def _tee(launch, started, runner, on_running, restore_signals):
+def _is_expired(launch, watch):
+    """Supervise the command. False when it has ended by itself, True when a deadline won and is frozen."""
+    while True:
+        left = watch.remaining()
+        if launch.has_ended(1.0 if left is None else min(left, 1.0)):
+            return False
+        if watch.expired():
+            # After a suspension, the output of the meantime is still in the pipe. The readers get a moment for it.
+            if launch.has_ended(0.05):
+                return False
+            if watch.freeze():
+                return True
+
+
+def _tee(launch, started, runner, on_running, restore_signals, streams, watch=None, on_timeout=None):
     """Stream the output of the running command until it ends, and describe its result."""
     out_collector = _StreamCollector(runner=runner)
     err_collector = _StreamCollector(runner=runner)
     proc = launch.proc
 
-    def _pump(pipe, dest, collector):
+    def _pump(pipe, dest, collector, is_stderr):
         fd = pipe.fileno()
         try:
             while True:
@@ -865,7 +942,10 @@ def _tee(launch, started, runner, on_running, restore_signals):
                     break
                 if not chunk:
                     break
+                # Observed before it is passed on, so a slow reader of our output hides nothing from the watch.
                 collector.feed(chunk)
+                if watch is not None:
+                    watch.feed(chunk, is_stderr=is_stderr)
                 try:
                     dest.write(chunk)
                     dest.flush()
@@ -878,14 +958,19 @@ def _tee(launch, started, runner, on_running, restore_signals):
             except OSError:
                 pass
 
-    t_out = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout.buffer, out_collector), daemon=True)
-    t_err = threading.Thread(target=_pump, args=(proc.stderr, sys.stderr.buffer, err_collector), daemon=True)
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, streams[0], out_collector, False), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, streams[1], err_collector, True), daemon=True)
     t_out.start()
     t_err.start()
 
     if on_running is not None:
         on_running()
-    exec_rc = launch.wait()
+    timeout = None
+    if watch is not None and _is_expired(launch, watch):
+        timeout = on_timeout(launch)
+        exec_rc = TIMEOUT_EXIT_CODE  # The end of the command after a signal is no result of it.
+    else:
+        exec_rc = launch.wait()
     restore_signals()
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
@@ -895,6 +980,10 @@ def _tee(launch, started, runner, on_running, restore_signals):
     err_b = err_collector.bounded_text()
     combined_bounded = out_b + ("\n" if out_b and err_b else "") + err_b
     digest = hashlib.sha256(combined_bounded.encode("utf-8")).hexdigest()
+    if timeout is not None:
+        return {"exitCode": exec_rc, "durationMs": watch.freeze()["elapsedMs"], "preExecUsageRejected": False,
+                "outputEvidenceDigest": digest, "spawnFailureKind": None, "timeout": timeout,
+                "tails": tuple((bytes(each.tail), each.total_bytes) for each in (out_collector, err_collector))}
     if exec_rc == 0:
         pre_exec = False
     else:
