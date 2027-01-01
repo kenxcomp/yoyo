@@ -1,0 +1,8 @@
+{"file": "plugins/t3-workflow/tests/test_drift.py", "reason": "Verify existing drift codes, unpaginated >20-task scan, autonomous skip, zero disk/lock writes, and watchdog template contract"}
+{"file": "plugins/t3-workflow/tests/test_reconcile.py", "reason": "Verify receipt reconciliation backward compatibility, legacy predecessor resolution, and diagnostic notification replay"}
+{"file": "plugins/t3-workflow/tests/test_groups.py", "reason": "Verify strict group board selector contract, pagination, and overlay_v2_task parity"}
+{"file": "plugins/t3-workflow/tests/test_sidebar.py", "reason": "Verify Dispatcher idle and retirement eligibility with ADVISORY_DRIFT and cancelled-before-start latestRunId rollback fixture"}
+{"file": "plugins/t3-workflow/tests/test_stale_run_review_unit.py", "reason": "Verify D12 direct argparse.Namespace compatibility on group_cli.dispatch_group"}
+{"file": "plugins/t3-workflow/tests/test_install.py", "reason": "Verify installer manifest includes worker_observations.py and run_diagnostics.py and fails on missing modules"}
+{"file": "plugins/t3-workflow/tests/test_observation_isolation.py", "reason": "Verify all newly added test classes comply with HOME/observation store isolation"}
+{"file": "plugins/t3-workflow/tests/test_run_watchdog_unit.py", "reason": "Verify P1 run_watch and test-gate timeout suite remains untouched and green"}
