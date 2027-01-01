@@ -1,0 +1,9 @@
+{"file": ".trellis/tasks/12-31-cleanup-targets-and-preferences/prd.md", "reason": "Requirements R1 to R24, locked decisions and acceptance criteria"}
+{"file": ".trellis/tasks/12-31-cleanup-targets-and-preferences/design.md", "reason": "Invariants, veto scopes, bound facts and the test matrix to check against"}
+{"file": ".trellis/tasks/12-31-cleanup-targets-and-preferences/research/plans/review-ledger.md", "reason": "Every recurring class needs its guard test in the diff"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "Check identity, SHA and selection at each boundary they cross"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "No second copy of an executor check in a skill, script or retirement module"}
+{"file": "docs/agent-architecture.md", "reason": "Stage authority and trust boundary that the change must respect"}
+{"file": "plugins/t3-workflow/references/coordinator-cleanup.md", "reason": "Code gate, mustInclude and confirmed actions stay intact"}
+{"file": "plugins/t3-workflow/references/communication.md", "reason": "Settlement stays committed on every reclamation outcome; no lock spans a network call"}
+{"file": "plugins/t3-workflow/references/test-scope.md", "reason": "Test tiers and the final gate on FINAL_SHA"}

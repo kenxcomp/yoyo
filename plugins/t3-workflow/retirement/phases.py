@@ -119,6 +119,16 @@ def archive_failures(unit, view, accepted=()):
     return [code for code in dict.fromkeys(reasons) if code not in answered]
 
 
+def is_archived(unit, view, accepted):
+    """Whether the archive of this Worker has the proof that `archive-worker` needs, whoever made it."""
+    return bool(view.archived and not view.uncleaned
+                and set(archive_failures(unit, view, accepted)) <= {"already_archived", "thread_not_listed"})
+
+
+def action_id(confirmation, name, subject, revision):
+    return f"{name}-{digest([confirmation['id'], name, subject, revision])[:12]}"
+
+
 def _archive_worker(unit, step, ledger):
     view = step.target
     reasons = archive_failures(unit, view, ledger["plan"]["accepted"])
@@ -206,13 +216,17 @@ def summary_facts(unit, ledger):
             "stays": ledger["plan"]["stays"], "selfArchive": "next"}
 
 
-def deliver_summary(unit, step, ledger, attempt):
+def deliver_summary(unit, step, ledger, attempt, targets=None):
+    """`targets` has the row of every cleanup target, or None for a plan without them."""
     facts = summary_facts(unit, ledger)
+    if targets is not None:
+        # Each target has one row, and its last state replaces the planned one.
+        facts.update(targets=targets, stays=[row for row in facts["stays"] if row["kind"] != "cleanup_target"])
     code = f"continue-{digest([ledger['confirmation']['id'], attempt])[:10]}"
     parts = [*facts["removedWorktrees"], *facts["deletedBranches"], *facts["disabledSessions"],
              *facts["deletedSchedules"], *facts["closedGroups"], *facts["retainedWorkers"],
              *(row["link"] or row["threadId"] for row in facts["archived"]), *facts["retainedByCleanup"],
-             *(row["subject"] for row in facts["stays"])]
+             *(row["subject"] for row in facts["stays"]), *(row["text"] for row in targets or ())]
     must = [*dict.fromkeys(filter(None, parts)), code]
     action = {"step": step.step, "kind": "message", "mustInclude": must, "code": code}
     return action, {"mustInclude": must, "code": code}, facts

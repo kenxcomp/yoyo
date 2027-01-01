@@ -12,13 +12,16 @@ token.
 
 | Command | Effect |
 | --- | --- |
-| `scope --thread T` | Owned set or refusal, a new collection and the exact evidence requests |
-| `collect --thread T --dir D` | Fills the evidence directory D from local reads and saved host results |
-| `preflight --thread T --evidence D [--accept CODE:SUBJECT]...` | Blockers, Dry-Run, digest and confirmation code |
-| `confirm --thread T --plan DIGEST --evidence D [--accept CODE:SUBJECT]...` | Rebuilds the plan, checks the user's reply and stores the confirmation |
+| `scope --thread T [--targets FILE]` | Owned set or refusal, a new collection and the exact evidence requests |
+| `collect --thread T --dir D [--targets FILE]` | Fills the evidence directory D from local reads and saved host results |
+| `preflight --thread T --evidence D [--targets FILE] [--accept CODE:SUBJECT]...` | Blockers, Dry-Run, digest and confirmation code |
+| `confirm --thread T --plan DIGEST --evidence D [--targets FILE] [--accept CODE:SUBJECT]...` | Rebuilds the plan, checks the user's reply and stores the confirmation |
 | `next --thread T --evidence D [--result ok\|refused]` | Verifies the outstanding step, then returns one action, `wait`, `halt` or `done` |
 | `status --thread T` | Stored phase, without evidence |
 | `check-inputs --expect DIGEST` | Run by a Worker in its own worktree before it deletes anything |
+
+`--targets` names the choice which worktrees and branches of the Workers may be deleted. Section 8 describes what it adds. Without it
+they all stay.
 
 ### `scope`
 
@@ -255,6 +258,7 @@ record item, a session ID, a schedule ID, a request ID or a record file name.
 | A | `settle-task` | `t3-flow.py group submit --file {command} --payload {payload} --lead T --deliver` |
 | A | `send-cleanup` | `t3_thread_send` to a Worker of the direct lane |
 | A | `settle-worker`, `ungroup-worker`, `archive-worker`, `unarchive-worker` | Host call for the Worker |
+| A | `reclaim-targets` | `t3-cleanup-targets.py run --retirement T --action ID`, only with `--targets` (section 8) |
 | B | `delete-schedule` | `delete_scheduled_task` |
 | B | `disable-session` | `t3-autonomous-state.sh disable` |
 | B | `close-group` | `t3-flow.py group close --expect-record DIGEST` |
@@ -267,7 +271,8 @@ ID, the session ID or the group ID.
 
 **Order.** Phase A handles one Worker after the other, sorted by thread ID, and the tasks of a Worker sorted by group
 and task ID. Per Worker: `settle-task` per uncleaned task, or `send-cleanup` and then `settle-worker` per task of the
-direct lane; `ungroup-worker` only from a sidebar group other than the Background group; then `archive-worker`. An
+direct lane; `ungroup-worker` only from a sidebar group other than the Background group; then `archive-worker`, and with
+selected targets `reclaim-targets` directly after it. An
 already cleaned Worker gets `settle-worker` only when it is not settled. Phase B has every `delete-schedule`, then every
 `disable-session`, then `close-group` per active group, each sorted by subject. Phase C is sorted by thread ID. Phase D
 is `deliver-summary`, `unpin-self` only for a pinned thread, `archive-self`. `unarchive-worker` and
@@ -418,3 +423,33 @@ A process under the same OS account can forge local files. That is the documente
 - `sidebar/layout.py`: `organize_self(action)`.
 - `scripts/t3-sidebar.py archive-worker`: reason `archive_deferred` while the task has an open `task.settle` whose frozen
   payload has `archiveBy: "lead"`. The plan of `tidy` skips such a Worker with the same reason.
+
+## 8. Cleanup targets
+
+With `--targets FILE` the retirement can also delete the worktree, the local branch and the remote branch of each Worker. FILE is the choice document
+for `coordinatorCleanup` from [cleanup targets](cleanup-targets.md), section 2. Use the same file for `scope`, `collect`, `preflight` and `confirm`. `next` reads the
+choice from the ledger. The reasons, the checks and the answers of the executor are described only there.
+
+A saved preference only skips the question about the targets. The complete Dry-Run and the code of the user stay mandatory.
+
+- **Refused choice.** `scope` answers `refused`, `collect` returns its empty answer, `preflight` has the verdict `refused`, and `confirm` stores nothing. `reasons` holds the code.
+- **Evidence.** `scope` and `collect` also list the reads for the targets. `preflight` has the additional key `evidenceNeeded`. While it is not empty, the
+  verdict is `blocked` with `evidence_missing` (and `confirm` likewise refuses with `evidence_missing` on an unexhausted unreadable target read in its fresh confirmation folder): repeat `collect` on the **same** phase folder until no missing target request remains (three calls per unreadable request give up so `preflight` finishes with `evidence_unreadable` rows and `confirm` reproduces the matching retained plan); start a new folder only when moving to a new phase or when the collection has expired. During execution (`reclaim-targets`), use a new folder on `evidence_needed` (after two collections without a usable result the affected targets are kept).
+- **Dry-Run.** Each Worker has exactly three rows. `dryRun.targets` holds those with `delete` and `conditional`. A kept one is in `dryRun.stays` with the kind `cleanup_target`.
+  These rows replace the two `stays` rows for the Worker's worktree and branch. The `text` of each row and each path of an inventory are in `mustInclude`.
+- **Step.** `reclaim-targets` handles all selected targets of one Worker, directly after its archive. A Worker that is archived already gets it at the same place. Nothing is
+  planned for a Worker without a `delete` or `conditional` row.
+- **Action.** Fill a new folder with `t3-cleanup-targets.py observe --retirement T --action ID`, replace `{evidence}` in `argv` with it, and run the command. `ID` is the `id` of the
+  action. On `evidence_needed` use another new folder and run the same command again. Call `next --result ok` only after `finished`.
+- **Unfinished operation.** While its process is alive, `next` answers `wait` with `cleanup_running`. Otherwise the step stays outstanding under the rules of section 5, and a
+  repeated action continues the same operation.
+- **Kept during the run.** A failed observation, a Git lock or an ignored file keeps the target, and the retirement goes on. If a confirmed fact has changed, for example a new
+  commit on the branch, `next` answers `halt` with `confirmation_void` and names the Worker and the reason in `changes`. The next preflight then shows the target as kept.
+- **Partial removal.** If Git could not delete a worktree completely, its row is `removal_incomplete` and the retirement goes on. The rest of the folder is a result
+  of this plan only in this run. A new preflight reports it as a blocker.
+- **Other Coordinators.** A worktree in which the Coordinator of another active group works is kept with `protected_checkout`, in the Dry-Run and before each
+  target. Their threads are part of the reads for the targets. When the host gives no usable answer about one, the targets are kept with `evidence_unreadable`, and
+  the retirement goes on. `next` does not read them. The row of the executor decides.
+- **Summary.** `summary.targets` has one row per Worker and target, with result and reason. Each `text` is in `mustInclude`.
+- **A worktree that is already gone.** It gets the row `keep`, `already_absent`. Its branches can still be deleted when an earlier operation proves what was removed.
+  Otherwise they are kept with `ownership_unproven`.

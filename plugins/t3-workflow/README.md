@@ -36,8 +36,8 @@ T3 Workflow is the control and delivery layer of Yoyo.
 | [`t3-tdd-adversarial`](skills/t3-tdd-adversarial/SKILL.md) | Separates implementation and testing across worktrees and verifies each red-to-green result. | An activated task needs implementation that is checked independently. |
 | [`t3-retry`](skills/t3-retry/SKILL.md) | Dual-dimensional breakpoints (context anchor + Git snapshot), isolated multi-model batch fork retries, adoption and comparison metrics. | You are unhappy with a result and want to compare models from the same breakpoint. |
 | [`t3-insights`](skills/t3-insights/SKILL.md) | Reads local workflow measurements, UI/retry comparisons and suggests improvements. See the [workflow report](references/insights.md). | Review communication overhead, retries, reviewer contributions and model usage. |
-| [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | Checks ownership before removing task worktrees, temporary branches and build outputs at wrap-up. | A task is merged and green, and its resources should go. |
-| [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | Checks one Coordinator with all its Workers, Dispatchers, sessions and groups, shows every blocker or a Dry-Run, and retires them step by step after your confirmation. See the [contract](references/coordinator-cleanup.md). | A release or feature is finished and its whole Coordinator should go. |
+| [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | Checks ownership before removing child worktrees, temporary branches and build outputs at wrap-up. Deletes the task's own [worktree and branches](#deleting-a-finished-tasks-worktree-and-branches) only if you select them. | A task is merged and green, and its resources should go. |
+| [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | Checks one Coordinator with all its Workers, Dispatchers, sessions and groups, shows every blocker or a Dry-Run, and retires them step by step after your confirmation. Can also delete the [worktrees and branches](#deleting-a-finished-tasks-worktree-and-branches) of its Workers. See the [contract](references/coordinator-cleanup.md). | A release or feature is finished and its whole Coordinator should go. |
 | [`t3-kerrigan`](skills/t3-kerrigan/SKILL.md) | Optional shared front desk. One thread per machine shows what every local coordinator has to say, carries your answers back and routes new requests. See the [contract](references/kerrigan.md). | You run several coordinators and want to follow them in one place. |
 | [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | Makes decisions unattended and records the alternatives and risks. Opens a local audit panel to confirm decisions and manage revocable [standing rules](references/standing-rules.md). | You want overnight or unattended execution, or want to stop being asked about one kind of decision. It is off by default. |
 
@@ -231,6 +231,18 @@ python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
 ```
 
 It lists worktrees of finished tasks, registered and unexplained build outputs and, for information, large folders such as DerivedData and simulators. Add `--json` for scripts. See the [build output reference](references/build-outputs.md).
+
+### Deleting a finished task's worktree and branches
+
+By default a finished task keeps its own worktree, its local branch and its branch on `origin`. You can have the cleanup delete any of the three. It asks you when you run `/t3-task-cleanup` yourself, when a coordinator settles a task, and when you retire a coordinator.
+
+- **You choose, once or for good.** Select the targets, and optionally **Remember this selection and do not ask again**. Task cleanup and coordinator retirement have separate preferences, for all projects or for one. Change them in `/t3-model-settings`. They live in `~/.config/t3-workflow/strategy.json`.
+- **A retirement still needs your code.** A saved preference only skips the question about the targets. You always see the complete Dry-Run and confirm it with its code.
+- **Unclear means kept.** Work that is not proven merged, an open PR, uncommitted or new changes, a protected branch, a program that still uses the folder or an unreachable `origin` keeps all three. The report names the reason for each target.
+- **Ignored files are shown first.** The plan lists files that Git ignores, such as `.env`. A file without an identical copy in the main checkout keeps the worktree, unless the task cleanup removed it as a leftover of this task.
+- **Interruptions are safe.** Finished deletions are recorded. Ask the coordinator to finish an open operation with `resume`.
+
+A deleted worktree cannot be restored. A branch can be created again from the reported commit while Git still has it. See the [cleanup targets reference](references/cleanup-targets.md).
 
 ### Native UI Bridge
 

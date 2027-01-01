@@ -190,7 +190,7 @@ class Evaluation:
         if view.place.kind == gitfacts.FOREIGN:
             add("worktree_foreign", str(view.place.path))
         elif view.place.kind == gitfacts.MISSING:
-            if view.uncleaned:
+            if view.uncleaned and not (view.archived and view.subject in self.unit.local.reclaimed):
                 add("worktree_missing", str(view.place.path or "no worktree is recorded"))
         elif view.tree_error:
             add("evidence_invalid", view.tree_error)
@@ -464,28 +464,7 @@ def open_receipts(unit, group):
 
 
 def leftovers(view):
-    """Resources of the ownership manifest that no cleanup has brought to their intended end."""
-    found, tree = [], view.tree
-    for child in tree["children"]:
-        if child["removable"]:
-            branch = child["recorded"][0]
-            kept = branch and branch != view.place.branch and gitfacts.exists(view.place.path, f"refs/heads/{branch}")
-            # A deleted folder that Git still lists is not removed.
-            present = child["class"] != gitfacts.MISSING or child["listed"]
-            if present or kept:
-                found.append(child["path"] if present else branch)
-    ownership_ = tree["ownership"]
-    found += [f"{row.get('role')} is active" for row in ownership_["allDelegates"] if row.get("terminalState") == "active"]
-    for row in ownership_["simulators"]:
-        ended = row.get("disposition") in ("deleted", "retained") or (
-            row.get("disposition") == "closed" and row.get("origin") == "pre-existing")
-        if not ended:
-            found.append(f"simulator {row.get('udid')}")
-    for row in ownership_["buildOutputs"]:
-        if row.get("disposition") not in gitfacts.KEPT and os.path.lexists(
-                os.path.join(view.place.path, str(row.get("path")))):
-            found.append(str(row.get("path")))
-    return found
+    return gitfacts.leftovers(view.place.path, view.place.branch, view.tree)
 
 
 def _close_reason(group):

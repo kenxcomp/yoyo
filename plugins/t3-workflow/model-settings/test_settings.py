@@ -281,6 +281,63 @@ class PanelTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_cleanup_profiles_need_a_repository_for_the_project_scope(self):
+        value = dict(worktree=True, localBranch=False, remoteBranch=False, dontAskAgain=True)
+        request = self.start_api()
+        cleanup = request()[1]["cleanup"]
+        self.assertEqual((cleanup["projectKey"], cleanup["status"]), ("", "ok"))
+        body = dict(action="cleanup", profile="taskCleanup", scope="project", value=value,
+                    cleanupRevision=cleanup["revision"])
+        self.assertEqual(request(body)[0], 400)
+        status, saved = request(dict(body, scope="global"))
+        self.assertEqual((status, set(saved)), (200, {"cleanup", "policy"}))
+        self.assertEqual(saved["cleanup"]["profiles"]["taskCleanup"]["effective"], value)
+        self.assertEqual(request(dict(body, scope="global"))[0], 409)
+        for change in (dict(scope="thread"), dict(profile="wipCap"), dict(scope="global", value={"worktree": True})):
+            self.assertEqual(request({**body, "cleanupRevision": saved["cleanup"]["revision"], **change})[0], 400)
+        # Every save returns both projections of the one saved document.
+        status, policy = request(dict(action="policy", scope="global", tier="deep",
+                                      policyRevision=saved["policy"]["revision"]))
+        self.assertEqual((status, set(policy)), (200, {"revision", "layers", "metrics", "effective", "cleanup"}))
+        status, cleared = request(dict(body, scope="global", value=None, cleanupRevision=policy["cleanup"]["revision"]))
+        self.assertEqual(status, 200)
+        self.assertEqual(cleared["policy"]["effective"]["tier"], "deep")
+        self.assertEqual(cleared["cleanup"]["profiles"]["taskCleanup"]["status"], "not_configured")
+
+    def test_panel_state_reads_strategy_once_so_cleanup_save_cannot_mask_concurrent_policy_write(self):
+        """C17: policy and cleanup projections share one strategy.json read so concurrent strategy edits conflict."""
+        from policy import preferences as policy_store
+        request = self.start_api()
+        calls = []
+        real_read = policy_store._read
+
+        def counting_read(*args, **kwargs):
+            calls.append(1)
+            return real_read(*args, **kwargs)
+
+        with unittest.mock.patch.object(policy_store, "_read", counting_read):
+            status, initial = request()
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), 1)
+        # Concurrent strategy edit after initial GET invalidates the initial cleanupRevision too.
+        concurrent_status, concurrent = request(dict(
+            action="policy", scope="global", tier="deep", policyRevision=initial["policy"]["revision"]))
+        self.assertEqual(concurrent_status, 200)
+        value = dict(worktree=True, localBranch=False, remoteBranch=False, dontAskAgain=False)
+        stale_cleanup_status, _ = request(dict(
+            action="cleanup", profile="taskCleanup", scope="global", value=value,
+            cleanupRevision=initial["cleanup"]["revision"]))
+        self.assertEqual(stale_cleanup_status, 409)
+        # A stale strategy draft using the old policy revision still conflicts after a fresh cleanup save.
+        fresh_status, fresh = request(dict(
+            action="cleanup", profile="taskCleanup", scope="global", value=value,
+            cleanupRevision=concurrent["cleanup"]["revision"]))
+        self.assertEqual(fresh_status, 200)
+        stale_policy_status, _ = request(dict(
+            action="policy", scope="global", tier="fast", policyRevision=initial["policy"]["revision"]))
+        self.assertEqual(stale_policy_status, 409)
+        self.assertEqual(request()[1]["policy"]["effective"]["tier"], "deep")
+
 
 if __name__ == "__main__":
     unittest.main()

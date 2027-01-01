@@ -189,6 +189,8 @@ limits: [build outputs](build-outputs.md), sections 4 and 5.
 
 The payload of `task.settle` may carry `inputDigest`, the digest of the Worker's worktree and cleanup manifest that the user has confirmed. `$t3-coordinator-cleanup` and the [settle message of the embedded view](native-ui-bridge.md#92-project-groups) set it. The Worker compares it with `check-inputs` before its first deletion and deletes nothing after a change.
 
+It may also carry `cleanupTargets`, the user's selection which of the Worker's worktree, local branch and remote branch may be deleted, with the expected commit. `group submit` checks it and refuses the command when it does not fit. A payload without it keeps all three. The Worker never deletes them. After the settlement and the verified archive, the Dispatcher runs the executor and names the results in the settlement milestone. A payload with `archiveBy: "lead"` belongs to a retirement and cannot carry the field. Shape, answers and the command that finishes an open operation: [cleanup targets](cleanup-targets.md).
+
 `group settle-cleanup --confirm-organized` sets the task to `settled`. In the same write it closes what still belongs to this
 task, for every transport mode:
 

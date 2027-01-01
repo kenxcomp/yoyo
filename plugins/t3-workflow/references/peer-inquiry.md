@@ -200,6 +200,8 @@ All four are evaluated from records and observations, never from the message. Th
 3. **Stale holder.** Lockfile: the file is unchanged, its process does not exist, nobody has the file open and nobody holds a `flock`. Port: the registered process is the only listener, listens on no other port, and has no client and no terminal. For both: no other process of this user works in the worktree.
 4. **Bounded.** The kind can be released, and the action touches only this one object.
 
+The cleanup can delete the worktree of a finished task when the user has selected it ([cleanup targets](cleanup-targets.md)). A registered resource that is still open keeps the worktree (`resource_open`). After a deletion gate 1 no longer holds, so nothing of that worktree is released.
+
 A finished task without a settled cleanup, with an open pull request or with a `keep` registration is `idle_retained`. A finished task alone never allows a release.
 
 The actions are one `SIGTERM` to the one registered process, or the removal of the one registered lockfile. The lockfile is renamed first. It is put back when Git tracks it or is updating its index, or when it is not the checked file. There is never a `SIGKILL`, a signal to a process group, or a removal of any other file.

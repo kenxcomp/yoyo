@@ -79,6 +79,8 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
     require(existing_group["targetRef"] == target_ref, "command targetRef does not match project group")
     from crossrepo import guard
     check_cross_repo = guard.before_submit(repo, existing_group, command, payload)
+    from . import cleanup_admission
+    check_targets = cleanup_admission.before_submit(repo, command, payload)
     with standing as check_standing, \
             group_transaction(repo, target_ref, stream=existing_group.get("stream"), write=True) as group:
         require_active_group(group, group_id)
@@ -193,10 +195,12 @@ def submit(repo, command, *, payload=None, lead_thread=None, dossier=None):
             if bound_wt and pay_wt:
                 require(normalize_worktree_path(bound_wt) == normalize_worktree_path(pay_wt),
                         "task.settle worktreePath conflicts with bound task")
+        use_selection = check_targets(group)
         from visualgate import gate
         visual = gate.entry_fields(repo, group, command, payload)
         if check_standing:
             check_standing(group)
+        use_selection()
         # All admission checks passed — publish immutable command file create-only before mutating group state (C13).
         published_digest = publish_immutable_json(command_file_path(repo, group_id, cmd_id), envelope)
         require(published_digest == body_digest, "command digest mismatch")

@@ -1,5 +1,6 @@
-import {activeRecommendation, consume, pendingPolicy, renderProfiles, resetProfile, roleRecommendations, sameChoice, supportsRole} from './profiles.js';
+import {acceptPolicyRevision, activeRecommendation, consume, pendingPolicy, renderProfiles, resetProfile, roleRecommendations, sameChoice, supportsRole} from './profiles.js';
 import {profileCopy} from './profile-copy.js';
+import {acceptCleanup, isCleanupDirty, renderCleanupCards} from './cleanup.js';
 import {element, field, hue, icon} from './elements.js';
 import {localizeDocument, preferredLanguage} from './i18n.js';
 import {renderUiDesignCard, resolveUiDesign} from './ui-mode.js';
@@ -9,12 +10,13 @@ let text, stages, scopes, keys, roles;
 let retryAvailable = false;
 
 const pad = n => String(n).padStart(2, '0');
-let state, scope, draft, busy = false, preview = '', timer, uiPromptDraft = null;
+let state, scope, draft, busy = false, preview = '', timer, uiPromptDraft = null, cleanupDrafts = {};
 function uiPromptDirty() {
   if (!state?.policy || uiPromptDraft === null) return false;
   const saved = resolveUiDesign(state.policy, scope, scopes, text).prompt;
   return uiPromptDraft.trim() !== saved.trim();
 }
+const sideDrafts = () => pendingPolicy() || uiPromptDirty() || isCleanupDirty(state, cleanupDrafts, scope);
 function equal(a,b) {
   if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v,i) => equal(v,b[i]));
   return a === b || (match(a,b) && a.effort === b.effort);
@@ -76,6 +78,20 @@ async function request(body, notice) {
       const detail = language === document.documentElement.lang && data.error;
       throw new Error(detail || (conflict ? text.conflict : text.tryAgain));
     }
+    if (body?.action === 'cleanup') {
+      delete cleanupDrafts[body.profile];
+      const matched = body.cleanupRevision === state.cleanup?.revision;
+      acceptCleanup(state, cleanupDrafts, data.cleanup);
+      if (matched) acceptPolicyRevision(state.policy, data.policy);
+      state.policy = data.policy;
+      renderCleanup();
+      notify(notice);
+      return profilePanel();
+    }
+    if (body?.action === 'policy') {
+      acceptCleanup(state, cleanupDrafts, data.cleanup);
+      renderCleanup();
+    }
     if (body && consume(data, body.action, state, notify, notice)) {
       if (body.action === 'policy' && Object.hasOwn(body, 'uiDesignPrompt')) uiPromptDraft = null;
       if (body.action === 'preview' || body.action === 'policy') renderGroups();
@@ -95,6 +111,7 @@ async function request(body, notice) {
       } else {
         renderScopes();
         renderPresets();
+        renderCleanup();
         updateSummary();
       }
       notify(body.action === 'delete' ? text.deleted : text.presetSaved(body.name));
@@ -162,6 +179,7 @@ function selectScope(key) {
   draft = {...state.layers[key]};
   preview = '';
   uiPromptDraft = null;
+  cleanupDrafts = {};
   renderEditor();
 }
 
@@ -173,7 +191,27 @@ function renderEditor() {
   $('#contextPath').textContent = scope === 'global' ? text.allProjects : state[scope];
   renderPresets();
   renderGroups();
+  renderCleanup();
   profilePanel();
+}
+
+function renderCleanup(focus) {
+  const box = $('#cleanup');
+  box.hidden = !state.cleanup;
+  if (!state.cleanup) return;
+  box.replaceChildren(renderCleanupCards({
+    state, scope, scopes, text, drafts: cleanupDrafts,
+    onDraft: (workflow, draft, id) => { cleanupDrafts[workflow] = draft; renderCleanup(id); },
+    onSave: (profile, value, cleanupRevision, name) =>
+      request({action:'cleanup', profile, scope, value, cleanupRevision}, text.cleanupSaved(name, scopes[scope])),
+    onReset: (profile, cleanupRevision, name) => {
+      if (confirm(text.cleanupResetPrompt(name, scopes[scope]))) {
+        request({action:'cleanup', profile, scope, value:null, cleanupRevision},
+          text.cleanupResetDone(name, scopes[scope]));
+      }
+    }
+  }));
+  document.getElementById(focus)?.focus({preventScroll:true});
 }
 
 function profilePanel() {
@@ -465,7 +503,7 @@ function markStage() {
 }
 
 function discard() {
-  return !(dirty() || pendingPolicy() || uiPromptDirty()) || confirm(text.discardPrompt);
+  return !(dirty() || sideDrafts()) || confirm(text.discardPrompt);
 }
 
 function renderNavigation() {
@@ -502,8 +540,8 @@ $('.skip').onclick = () => {
 $('#delete').replaceChildren(icon('trash'));
 $('#reload').replaceChildren(icon('reload'));
 $('#reload').onclick = () => { if (discard()) request(); };
-$('#reset').onclick = () => { if (!(pendingPolicy() || uiPromptDirty()) || discard()) selectScope(scope); };
-$('#save').onclick = () => { if (!(pendingPolicy() || uiPromptDirty()) || discard()) request({action:'save', scope, roles:draft}); };
+$('#reset').onclick = () => { if (!sideDrafts() || discard()) selectScope(scope); };
+$('#save').onclick = () => { if (!sideDrafts() || discard()) request({action:'save', scope, roles:draft}); };
 $('#presets').onchange = event => {
   if (!discard()) return renderPresets();
   resetProfile();
@@ -533,7 +571,7 @@ $('dialog').onclose = () => {
 window.addEventListener('scroll', markStage, {passive:true});
 window.addEventListener('resize', markStage, {passive:true});
 window.addEventListener('beforeunload', event => {
-  if (dirty() || pendingPolicy() || uiPromptDirty()) { event.preventDefault(); event.returnValue = true; }
+  if (dirty() || sideDrafts()) { event.preventDefault(); event.returnValue = true; }
 });
 
 const LANG_KEY = 't3-model-settings-lang';

@@ -110,9 +110,15 @@ def _worker_steps(view, retained):
     return [*steps, Step("A", "archive-worker", thread, view)]
 
 
-def steps(unit, retained):
-    """Every step that is left, in order. Each phase follows from facts, so an earlier one cannot be skipped."""
-    found = [step for view in unit.workers.values() for step in _worker_steps(view, retained)]
+def steps(unit, retained, reclaim=frozenset()):
+    """Every step that is left, in order. Each phase follows from facts, so an earlier one cannot be skipped.
+
+    `reclaim` has the Workers with cleanup targets that are not finished."""
+    found = []
+    for view in unit.workers.values():
+        found += _worker_steps(view, retained)
+        if view.subject in reclaim:
+            found.append(Step("A", "reclaim-targets", view.subject, view))
     enabled = [session for session in unit.sessions if session["enabled"]]
     found += [Step("B", "delete-schedule", session["schedule"], session)
               for session in sorted(enabled, key=lambda row: row["schedule"])
@@ -132,8 +138,9 @@ def steps(unit, retained):
 
 # The fact that asks for a step, as `changes` names it when nobody has confirmed the step.
 FIELDS = {"settle-task": "cleanup", "send-cleanup": "cleanup", "settle-worker": "settled",
-          "ungroup-worker": "sidebarGroup", "archive-worker": "archived", "delete-schedule": "schedule",
-          "disable-session": "enabled", "close-group": "status", "archive-dispatcher": "archived", "unpin-self": "pinned"}
+          "ungroup-worker": "sidebarGroup", "archive-worker": "archived", "reclaim-targets": "targets",
+          "delete-schedule": "schedule", "disable-session": "enabled", "close-group": "status",
+          "archive-dispatcher": "archived", "unpin-self": "pinned"}
 
 
 def still_open(confirmed, left):
@@ -208,9 +215,9 @@ def threads(unit, retained):
     return found
 
 
-def stays(unit, decision):
-    """Everything that this plan leaves in place."""
-    found = []
+def stays(unit, decision, targets=None):
+    """Everything that this plan leaves in place. `targets` replaces the two general rows of each worktree."""
+    found = targets.kept if targets else []
 
     def add(kind, subject, reason):
         found.append({"kind": kind, "subject": subject, "reason": reason})
@@ -225,8 +232,9 @@ def stays(unit, decision):
             add("worker", view.subject, "retained by the user")
         if view.place.kind != gitfacts.VALID or view.tree_error:
             continue
-        add("worktree", view.place.path, "a Worker keeps its own worktree")
-        if view.place.branch:
+        if targets is None:
+            add("worktree", view.place.path, "a Worker keeps its own worktree")
+        if view.place.branch and targets is None:
             add("branch", view.place.branch, "a Worker keeps its task branch")
         cleans = lane(view, decision.retained) in (GROUPED, DIRECT)
         for child in view.tree["children"]:
@@ -315,9 +323,11 @@ def baseline(unit):
         "sessions": {row["id"]: row["schedule"] for row in unit.sessions}, "deleted": unit.deleted}
 
 
-def _worker_changes(before, after, cleaned, proven):
+def _worker_changes(before, after, cleaned, proven, reclaimed=False):
     """Changed fields of one Worker. `cleaned` are the cleanup runs of this confirmation, and `proven` allows a new
-    archive."""
+    archive. `reclaimed` explains everything that only an existing worktree shows."""
+    if reclaimed:
+        after = {**after, **{name: before[name] for name in ("class", "head", "branch", "stage", "ownership", "children")}}
     fixed = ["items", "worktree", "threadWorktree", "class", "head", "branch"]
     if not cleaned:
         fixed += ["ownership", "stage", "children"]
@@ -381,11 +391,11 @@ def changes_of(before, view, cleaned, archived):
     return [{"subject": view.subject, "field": name} for name in fields]
 
 
-def changes(before, unit, expected, cleaned, archived):
+def changes(before, unit, expected, cleaned, archived, reclaimed=frozenset()):
     """[{subject, field}] for everything that differs from the baseline and is not a result of the plan.
 
     `expected` maps each group ID to its command IDs, `cleaned` maps each Worker to its new cleanup runs, and `archived`
-    has the Workers whose archive is proven.
+    has the Workers whose archive is proven. The cleanup of the targets has removed the worktrees of `reclaimed`.
     """
     after, found = baseline(unit), []
     for kind in ("groups", "workers"):
@@ -397,7 +407,8 @@ def changes(before, unit, expected, cleaned, archived):
         found += [(name, item) for item in _group_changes(confirmed, after["groups"][name], ours, closed)]
     for name in sorted(set(before["workers"]) & set(after["workers"])):
         found += [(name, item) for item in _worker_changes(before["workers"][name], after["workers"][name],
-                                                           cleaned.get(name, ()), name in archived)]
+                                                           cleaned.get(name, ()), name in archived,
+                                                           name in reclaimed)]
     for kind in ("version1", "unbound"):
         if before[kind] != after[kind]:
             found.append((unit.scope.thread, kind))
@@ -410,19 +421,24 @@ def changes(before, unit, expected, cleaned, archived):
 
 
 class Plan:
-    """The complete answer of `preflight`."""
+    """The complete answer of `preflight`. `select` plans the cleanup targets."""
 
-    def __init__(self, unit, acceptances):
+    def __init__(self, unit, acceptances, select=None):
         self.unit, self.decision = unit, Decision(unit, acceptances)
+        self.targets = select(unit, self.decision) if select else None
         self.blockers = self.decision.blockers + [
             preflight.blocker("acceptance_invalid", name, "acceptance", "no current blocker allows this decision")
             for name in self.decision.unmatched]
+        if self.targets:
+            self.blockers += [preflight.blocker("evidence_missing", request["id"], "evidence", "no usable answer yet")
+                              for request in self.targets.missing]
         self.clean = not self.blockers
-        self.steps = steps(unit, self.decision.retained) if self.clean else []
-        self.facts = baseline(unit) if self.clean else None
+        self.steps = steps(unit, self.decision.retained, self.targets.workers if self.targets else ()) \
+            if self.clean else []
+        self.facts = {**baseline(unit), **({"targets": self.targets.bound} if self.targets else {})} if self.clean else None
         self.digest = digest([1, unit.scope.thread, str(unit.local.common), self.facts, sorted(self.decision.names),
-                              [step.action for step in self.steps], sorted(self.decision.retained),
-                              unit.scope.unproven]) if self.clean else None
+                              [step.action for step in self.steps], sorted(self.decision.retained), unit.scope.unproven,
+                              *([self.targets.consent] if self.targets else [])]) if self.clean else None
 
     @property
     def code(self):
@@ -434,7 +450,7 @@ class Plan:
 
     @cached_property
     def stays(self):
-        return stays(self.unit, self.decision)
+        return stays(self.unit, self.decision, self.targets)
 
     @property
     def must_include(self):
@@ -444,7 +460,8 @@ class Plan:
         return list(dict.fromkeys([
             self.code, *(row["link"] or row["threadId"] for row in self.threads),
             *(f"{number}. {step.step} {step.subject}" for number, step in enumerate(self.steps, 1)),
-            *(row["subject"] for row in self.stays), *self.decision.names, listings.IDLE_CHILDREN]))
+            *(row["subject"] for row in self.stays), *(self.targets.texts if self.targets else ()),
+            *self.decision.names, listings.IDLE_CHILDREN]))
 
     def report(self):
         return {"verdict": "clean" if self.clean else "blocked",
@@ -452,4 +469,6 @@ class Plan:
                 "code": self.code, "blockers": self.blockers, "accepted": self.decision.accepted,
                 "mustInclude": self.must_include,
                 "dryRun": {"threads": self.threads, "actions": [step.shown for step in self.steps], "stays": self.stays,
-                           "notChecked": ["other_repositories", listings.IDLE_CHILDREN]}}
+                           "notChecked": ["other_repositories", listings.IDLE_CHILDREN],
+                           **({"targets": self.targets.planned} if self.targets else {})},
+                **({"evidenceNeeded": self.targets.missing} if self.targets else {})}

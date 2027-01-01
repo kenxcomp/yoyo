@@ -25,6 +25,7 @@ STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
           "/profiles.css": ("profiles.css", "text/css"),
           "/profile-copy.js": ("profile-copy.js", "text/javascript"),
           "/ui-mode.js": ("ui-mode.js", "text/javascript"),
+          "/cleanup.js": ("cleanup.js", "text/javascript"),
           "/elements.js": ("elements.js", "text/javascript")}
 
 

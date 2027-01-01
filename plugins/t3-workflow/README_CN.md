@@ -36,8 +36,8 @@ T3 Workflow 是 Yoyo 的控制与交付层。
 | [`t3-tdd-adversarial`](skills/t3-tdd-adversarial/SKILL.md) | 在不同工作树中分离实现与测试，并逐项验证先红后绿。 | 已激活的任务需要被独立验证的实现。 |
 | [`t3-retry`](skills/t3-retry/SKILL.md) | 双维断点（上下文锚点 + Git 快照）、隔离的多模型批量 Fork 重试、采纳与对比指标。 | 对结果不满意，想从同一断点换多个模型对比。 |
 | [`t3-insights`](skills/t3-insights/SKILL.md) | 读取本机工作流统计与 UI/重试对比，并给出改进建议。详见[工作流报告](references/insights.md)。 | 复盘通信开销、重试、审查者贡献和模型用量。 |
-| [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | 收尾时先核验归属，再删除任务工作树、临时分支和构建产物。 | 任务已合并且测试全绿，需要清理任务资源。 |
-| [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | 检查单个统筹线程及其全部工作线程、调度器、会话与项目组，列出所有阻塞项或完整 Dry-Run，经你确认后逐步退役。详见[契约](references/coordinator-cleanup.md)。 | 一个版本或功能已经完成，整个统筹线程可以收尾。 |
+| [`t3-task-cleanup`](skills/t3-task-cleanup/SKILL.md) | 收尾时先核验归属，再删除子工作树、临时分支和构建产物。任务自己的[工作树与分支](#删除已完成任务的工作树与分支)只在你选择后才删除。 | 任务已合并且测试全绿，需要清理任务资源。 |
+| [`t3-coordinator-cleanup`](skills/t3-coordinator-cleanup/SKILL.md) | 检查单个统筹线程及其全部工作线程、调度器、会话与项目组，列出所有阻塞项或完整 Dry-Run，经你确认后逐步退役。也可以删除其工作线程的[工作树与分支](#删除已完成任务的工作树与分支)。详见[契约](references/coordinator-cleanup.md)。 | 一个版本或功能已经完成，整个统筹线程可以收尾。 |
 | [`t3-kerrigan`](skills/t3-kerrigan/SKILL.md) | 可选的统一总台。每台机器一个线程，集中展示本机所有统筹线程的消息，转达你的回答，并分派新需求。详见[契约](references/kerrigan.md)。 | 同时运行多个统筹线程，想在一处跟进。 |
 | [`t3-autonomous-mode`](skills/t3-autonomous-mode/SKILL.md) | 无人值守时代为决策，并记录备选项与风险。打开本地审计面板，逐类确认决策，并管理可撤销的[长期授权](references/standing-rules.md)。 | 需要夜间或无人值守执行，或不想再被反复询问某类决策。默认关闭。 |
 
@@ -231,6 +231,18 @@ python3 -B plugins/t3-workflow/scripts/t3-flow.py disk-audit
 ```
 
 它会列出已完成任务的工作树、已登记和来源不明的构建产物，并附上 DerivedData、模拟器等大目录供参考。脚本可加 `--json`。详见[构建产物说明](references/build-outputs.md)。
+
+### 删除已完成任务的工作树与分支
+
+默认情况下，任务完成后会保留它自己的工作树、本地分支和 `origin` 上的分支。你可以让清理流程删除其中任意几项，包括远程分支。以下三种情况会询问你：你亲自运行 `/t3-task-cleanup`、统筹线程结算任务，以及统筹线程退役。
+
+- **可以只选这一次，也可以长期生效。** 选择要删除的目标，需要时勾选**记住本次选择，以后不再询问**。任务清理和统筹线程退役各有一份偏好，可用于所有项目或单个项目。在 `/t3-model-settings` 中修改，保存在 `~/.config/t3-workflow/strategy.json`。
+- **退役仍然需要确认码。** 已保存的偏好只会跳过“删除哪些目标”这一问。你始终会看到完整的 Dry-Run，并用其中的确认码确认。
+- **无法确定就保留。** 只要合并未得到证明、PR 仍未关闭、有未提交或新增的改动、分支受保护、仍有程序在使用该目录，或 `origin` 无法访问，三项都会保留。报告会逐项说明原因。
+- **先列出被忽略的文件。** 计划会列出 `.env` 等被 Git 忽略的文件。如果某个文件在主检出目录中没有完全相同的副本，工作树就会保留，除非任务清理已将它作为本任务的遗留文件删除。
+- **中断后可以继续。** 已完成的删除都有记录。让统筹线程用 `resume` 完成未结束的操作即可。
+
+工作树删除后无法恢复。只要 Git 中还有对应的提交，就可以用报告里的提交重新创建分支。详见[清理目标说明](references/cleanup-targets.md)。
 
 ### Native UI Bridge
 

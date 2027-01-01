@@ -177,6 +177,17 @@ export function policyDraft(policy, scope, draft) {
   return draft || {...policy.layers[scope], metrics:policy.metrics, revision:policy.revision};
 }
 
+/**
+ * Advance a pending strategy draft after an own cleanup save on the same strategy
+ * document. Only a draft holding `previous.revision` moves on; any other revision
+ * stays untouched so real concurrent edits still conflict.
+ */
+export function acceptPolicyRevision(previous, next, target = view) {
+  if (target?.policy && next?.revision && target.policy.revision === previous?.revision) {
+    target.policy = {...target.policy, revision: next.revision};
+  }
+}
+
 function strategy(policy, scope, text, request, render) {
   const box = details(text.policies, view.strategy, open => view.strategy = open);
   const effective = policy.effective;
