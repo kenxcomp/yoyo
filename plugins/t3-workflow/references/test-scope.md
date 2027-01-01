@@ -262,6 +262,11 @@ terminal for job control or password prompts. Without a final gate, `--quiet-tim
 evidence. `SIGTERM`, `SIGINT` and `SIGHUP` of the
 runner are passed on, `SIGHUP` not under `nohup`. If the runner of such an ungoverned
 command gets `SIGKILL`, its command continues without supervision and without a record.
+Without an active timeout or cancellation, a run still settles on the exit of its leader
+within the bounded pipe-drain window even if background descendants linger in the group (so
+background helpers do not delay a normal pass). Once a timeout or cancellation triggers, the
+entire verified process group — including descendants surviving an exited leader — is
+terminated.
 
 ## Runs that are ended automatically
 
