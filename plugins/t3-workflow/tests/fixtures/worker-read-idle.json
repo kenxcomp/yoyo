@@ -1,0 +1,50 @@
+{
+  "thread": {
+    "threadId": "worker-real-1",
+    "projectId": "demo-project",
+    "title": "Sample worker task",
+    "link": "[Sample worker task](t3-thread://v2/env-sample-1/worker-real-1)",
+    "createdBy": "agent",
+    "creationSource": "mcp",
+    "status": "completed",
+    "latestRunId": "run:thread:worker-real-1:ordinal:1",
+    "activeRunId": null,
+    "providerInstanceId": "codex",
+    "model": "gpt-6.2-sol",
+    "runtimeMode": "full-access",
+    "interactionMode": "default",
+    "linkedPullRequest": null,
+    "titleRegeneration": null,
+    "branch": "feat/observation",
+    "worktreePath": "/tmp/sample-worktree",
+    "parentThreadId": null,
+    "relationshipToParent": null,
+    "runCount": 1,
+    "itemCount": 12,
+    "pendingRequestCount": 0,
+    "archived": false,
+    "settled": false,
+    "settledAt": null,
+    "snoozed": false,
+    "snoozedUntil": null,
+    "createdAt": "2027-01-01T18:46:15.306Z",
+    "updatedAt": "2027-01-01T18:50:35.519Z"
+  },
+  "recentRuns": [
+    {
+      "runId": "run:thread:worker-real-1:ordinal:1",
+      "ordinal": 1,
+      "status": "completed",
+      "providerInstanceId": "codex",
+      "model": "gpt-6.2-sol",
+      "executedModel": "gpt-6.2-sol",
+      "requestedAt": "2027-01-01T18:46:15.306Z",
+      "startedAt": "2027-01-01T18:46:15.378Z",
+      "completedAt": "2027-01-01T18:48:11.993Z"
+    }
+  ],
+  "items": [],
+  "nextPosition": 11,
+  "hasMore": false,
+  "earlierPosition": null
+}
