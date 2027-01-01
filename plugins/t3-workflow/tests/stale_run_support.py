@@ -64,8 +64,9 @@ def drop_new_keys(repo):
     path = workflow_file(repo)
     state = json.loads(path.read_text())
     gate = state["testGate"]
+    gate.pop("timedOutRuns", None)
     for record in filter(None, (gate["lease"], gate["activeRun"])):
-        for key in ("issuedRevision", "runnerStart", "groupStart"):
+        for key in ("issuedRevision", "runnerStart", "groupStart", "watch"):
             record.pop(key, None)
     path.write_text(json.dumps(state))
 
