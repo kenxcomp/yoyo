@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from home_isolation import isolate_home
 from communication.contracts import digest
+from platform_compat import ensure_anchor_dir, ensure_private_dir
 from policy import cleanup_preferences as cleanup, preferences
 
 PROJECT, OTHER = "a" * 64, "b" * 64
@@ -19,8 +20,11 @@ EMPTY = {"v": 1, "metrics": False, "global_layer": {}, "project": {}, "thread": 
 
 class Profiles(unittest.TestCase):
     def setUp(self):
-        self.path = isolate_home(self) / ".config/t3-workflow/strategy.json"
-        self.path.parent.mkdir(parents=True)
+        home = isolate_home(self)
+        self.assertEqual(Path.home(), home)
+        anchor = ensure_anchor_dir(home / ".config", parent_must_not_be_reparse=True)
+        strategy_dir = ensure_private_dir(anchor / "t3-workflow", create=True, anchor=anchor)
+        self.path = strategy_dir / "strategy.json"
 
     def store(self, **changes):
         self.path.write_text(json.dumps({**EMPTY, **changes}))

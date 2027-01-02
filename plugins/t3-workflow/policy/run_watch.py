@@ -5,7 +5,6 @@ state: `stale_run` ends a group and `test_gate` stores the record.
 """
 from collections import deque, namedtuple
 from datetime import datetime, timezone
-import errno
 import os
 import re
 import threading
@@ -13,6 +12,7 @@ import time
 import unicodedata
 
 from communication.contracts import encode
+from platform_compat import is_broken_pipe_error
 
 # The largest integer that JSON readers keep exact. The schema and the Perl validator have the same limit.
 MAX_SAFE_INT = 2**53 - 1
@@ -378,7 +378,7 @@ class BoundedFdWriter:
                 except OSError as exc:
                     with self._changed:
                         # Nobody reads any more, as behind `| head`. That is no loss to report.
-                        if exc.errno == errno.EPIPE:
+                        if is_broken_pipe_error(exc, closed_pipe_context=True):
                             self.is_closed_outside, self._queue, self._size = True, deque(), 0
                         else:
                             self.dropped += len(rest)

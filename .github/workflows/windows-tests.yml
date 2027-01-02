@@ -1,0 +1,100 @@
+name: Windows Native & POSIX Cross-Check Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native:
+    name: Windows Native (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify platform_compat package compilation and size limits
+        working-directory: plugins/t3-workflow
+        run: |
+          $files = Get-ChildItem -Path platform_compat -Filter *.py
+          if ($files.Count -eq 0) { throw "No platform_compat files found" }
+          foreach ($f in $files) {
+            $lines = (Get-Content -Path $f.FullName | Measure-Object -Line).Lines
+            if ($lines -gt 500) { throw "$($f.Name) exceeds 500 lines ($lines)" }
+          }
+          python -B -m py_compile ($files | ForEach-Object { $_.FullName })
+
+      - name: Run native Windows Phase 1a test manifest (zero skips)
+        working-directory: plugins/t3-workflow
+        run: |
+          $env:PYTHONPATH = ".;tests"
+          python -B tests/windows_ci_manifest.py --strict-no-skips -v
+
+  posix-crosscheck:
+    name: POSIX Cross-Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository (full depth)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run native manifest on POSIX
+        working-directory: plugins/t3-workflow
+        run: |
+          PYTHONPATH=".:tests" python3 -B tests/windows_ci_manifest.py -v
+
+      - name: Run POSIX-only adapted core suites
+        working-directory: plugins/t3-workflow
+        run: |
+          PYTHONPATH=".:tests" python3 -B -m unittest -v \
+            test_flow \
+            test_groups \
+            test_project_groups \
+            test_policy \
+            test_process_identity \
+            test_invocation_error \
+            test_test_gate \
+            test_stale_run \
+            test_stale_run_review_unit \
+            test_stale_run_flow \
+            test_run_timeouts \
+            test_heavy_build \
+            test_delivery_feedback_refusals \
+            test_install
+
+      - name: Verify isolated install-skills.sh lifecycle
+        run: |
+          TMP_TARGET=$(mktemp -d)
+          trap 'rm -rf "$TMP_TARGET"' EXIT
+          bash plugins/t3-workflow/scripts/install-skills.sh --target "$TMP_TARGET"
+          bash plugins/t3-workflow/scripts/install-skills.sh --target "$TMP_TARGET" --check
+          bash plugins/t3-workflow/scripts/install-skills.sh --target "$TMP_TARGET" --uninstall

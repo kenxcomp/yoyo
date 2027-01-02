@@ -8,19 +8,30 @@ import subprocess
 from .contracts import ROOT, decode, digest, require
 
 
+def _cmd_subname(cmd):
+    if cmd[0] == "bash" and len(cmd) > 2:
+        return cmd[2]
+    idx = 1
+    while idx + 1 < len(cmd) and cmd[idx] == "-c":
+        idx += 2
+    return cmd[idx] if idx < len(cmd) else cmd[-1]
+
+
 def run(root, *cmd):
     # A parent agent may have an entirely different worktree selected.
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=30,
-                          env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="strict",
+                          timeout=30, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
     if proc.returncode:
         reasons = [s[7:] for s in proc.stdout.splitlines() if s.startswith("REASON=")]
-        raise ValueError(f"{Path(cmd[0]).name} {cmd[2] if cmd[0]=='bash' else cmd[1]} failed"
+        raise ValueError(f"{Path(cmd[0]).name} {_cmd_subname(cmd)} failed"
                          + (" (" + reasons[0][:180] + ")" if reasons else ""))
     # Preserve leading spaces in literal names for NUL-delimited net patch audits.
     return proc.stdout if "-z" in cmd else proc.stdout.strip()
 
 
 def git(root, *args):
+    if args and args[0] == "rev-parse":
+        return run(root, "git", "-c", "core.quotepath=false", *args)
     return run(root, "git", *args)
 
 

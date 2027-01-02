@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+from platform_compat import evaluate_windows_observation, is_windows
+
 OWNED_LIVE, PROVEN_GONE, UNKNOWN = "owned-live", "proven-gone", "unknown"
 MEMBER_LIMIT = 64
 SNAPSHOT_SECONDS = 5.0
@@ -177,11 +179,90 @@ class System:
     def killpg(self, pgid, signum):
         os.killpg(pgid, signum)
 
+    def is_run_absent(self, run):
+        """Run-aware group absence check (POSIX delegates to `is_absent(pgid, is_group=True)`)."""
+        return self.is_absent((run or {}).get("pgid") or 0, is_group=True)
+
+    def run_group_rows(self, run, timeout=None):
+        """Run-aware process list for timeout reports (POSIX delegates to `group_rows`)."""
+        return self.group_rows((run or {}).get("pgid") or 0, timeout)
+
+    def observe_run(self, run, *, members=(), timeout=None):
+        """Optional OS-native override for `observe()`. Returns Observation or None to use POSIX logic."""
+        return None
+
+    def signal_verified_group(self, run, signum, *, members=(), timeout=None):
+        """Prove ownership and deliver `signum`. Returns `(Observation, delivery_status)`."""
+        observation = observe(run, members=members, system=self, timeout=timeout)
+        if observation.status != OWNED_LIVE:
+            return observation, "not_attempted"
+        try:
+            self.killpg(run["pgid"], signum)
+        except OSError:
+            # The group ended after the proof. The next observation tells.
+            pass
+        return observation, "delivered"
+
     def monotonic(self):
         return time.monotonic()
 
     def sleep(self, seconds):
         time.sleep(seconds)
+
+
+class WindowsSystem(System):
+    """Native Windows backend using Toolhelp snapshots, TokenUser SIDs, and verified Job Objects."""
+
+    def own_pgid(self):
+        return os.getpid()
+
+    def own_uid(self):
+        from platform_compat import _win32_security
+        return _win32_security.win32_current_user_sid()
+
+    def start_identity(self, pid):
+        from platform_compat import _win32_process
+        return _win32_process.win32_process_start_identity(pid)
+
+    def start_and_group(self, pid):
+        ident = self.start_identity(pid)
+        return (ident, pid) if ident else None
+
+    def snapshot(self, timeout=None):
+        from platform_compat import _win32_process
+        snap = _win32_process.win32_process_snapshot()
+        if not snap:
+            return None
+        return {pid: Process(ppid, pid, _win32_process.win32_process_owner_sid(pid), "R")
+                for pid, (ppid, _exe) in snap.items()}
+
+    def is_absent(self, number, *, is_group=False):
+        if number <= 0:
+            return True
+        if is_group:
+            return False  # Bare pgid-only queries fail closed on Windows (require job-backed run).
+        from platform_compat import _win32_process
+        snap = _win32_process.win32_process_snapshot()
+        return bool(snap is not None and os.getpid() in snap and number not in snap)
+
+    def is_run_absent(self, run):
+        return self.observe_run(run or {}).group_ended
+
+    def run_group_rows(self, run, timeout=None):
+        from platform_compat import _win32_process
+        return _win32_process.win32_group_rows(run, timeout=timeout)
+
+    def observe_run(self, run, *, members=(), timeout=None):
+        from platform_compat import _win32_process
+        facts = _win32_process.build_windows_observe_facts(run)
+        status, reused, group_ended, is_pending, reason = evaluate_windows_observation(facts)
+        return Observation(status, reused, (), reason, is_pending, group_ended)
+
+    def signal_verified_group(self, run, signum, *, members=(), timeout=None):
+        from platform_compat import _win32_process
+        facts, delivery = _win32_process.win32_signal_verified_job(run, signum, members=members, timeout=timeout)
+        status, reused, group_ended, is_pending, reason = evaluate_windows_observation(facts)
+        return Observation(status, reused, (), reason, is_pending, group_ended), delivery
 
 
 def _list_processes(columns, timeout):
@@ -205,7 +286,7 @@ def _boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-SYSTEM = System()
+SYSTEM = WindowsSystem() if is_windows() else System()
 
 
 def is_living(process):
@@ -228,7 +309,7 @@ def _runner_state(run, processes, system):
     if pid <= 0 or not is_living(processes.get(pid)):
         return "gone"
     # The runner never changes its user, and macOS does not tell the start identity of another user's process.
-    if processes[pid].uid != system.own_uid():
+    if processes[pid].uid is not None and processes[pid].uid != system.own_uid():
         return "reused"
     identity = system.start_identity(pid)
     if identity is None:
@@ -322,7 +403,7 @@ def _gone_since_boot(run, system):
 
 def _observe_without_list(run, system):
     """Only the absence of every recorded ID or a later boot is a proof here, and nothing proves ownership."""
-    if system.is_absent(run.get("pid") or 0) and system.is_absent(run.get("pgid") or 0, is_group=True):
+    if system.is_absent(run.get("pid") or 0) and system.is_run_absent(run):
         return Observation(PROVEN_GONE, False, (), "no recorded process is alive", group_ended=True)
     return (_gone_since_boot(run, system)
             or Observation(UNKNOWN, False, (), "the process list could not be read completely"))
@@ -331,6 +412,9 @@ def _observe_without_list(run, system):
 def observe(run, *, members=(), system=None, timeout=None):
     """Observe the processes of an activeRun record. `members` were verified earlier by the same cancellation."""
     system = system or SYSTEM
+    custom = system.observe_run(run, members=members, timeout=timeout)
+    if custom is not None:
+        return custom
     processes = system.snapshot(timeout)
     # The list must at least have the process that asked for it.
     if not processes or system.own_pid() not in processes:
@@ -356,6 +440,9 @@ def observe(run, *, members=(), system=None, timeout=None):
 def child_group_identity(pgid, *, system=None):
     """Start identity of `pgid` when its leader is a living child of this process in its own session, else None."""
     system = system or SYSTEM
+    if isinstance(system, WindowsSystem):
+        from platform_compat import _win32_launch
+        return _win32_launch.lookup_held_child_group_identity(pgid)
     own = system.own_pid()
     if pgid <= 1 or pgid in (own, system.own_pgid()) or system.session(pgid) != pgid:
         return None
@@ -365,14 +452,10 @@ def child_group_identity(pgid, *, system=None):
     return system.start_identity(pgid)
 
 
-def signal_group(run, signum, *, members=(), system=None, timeout=None):
+def signal_group(run, signum, *, members=(), system=None, timeout=None, on_delivery=None):
     """Prove ownership again and send `signum` to the group. Returns the observation, signals only OWNED_LIVE."""
     system = system or SYSTEM
-    observation = observe(run, members=members, system=system, timeout=timeout)
-    if observation.status == OWNED_LIVE:
-        try:
-            system.killpg(run["pgid"], signum)
-        except OSError:
-            # The group ended after the proof. The next observation tells.
-            pass
+    observation, delivery = system.signal_verified_group(run, signum, members=members, timeout=timeout)
+    if on_delivery is not None:
+        on_delivery(delivery)
     return observation

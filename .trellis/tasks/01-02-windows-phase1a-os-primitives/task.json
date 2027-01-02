@@ -1,0 +1,43 @@
+{
+  "id": "windows-phase1a-os-primitives",
+  "name": "windows-phase1a-os-primitives",
+  "title": "Windows native Phase 1a: cross-platform OS primitives, core adoption, and Windows CI (Part of #70)",
+  "description": "GitHub Issue #70 (https://github.com/kenxcomp/yoyo/issues/70): Phase 1a foundational cross-platform OS primitives layer (plugins/t3-workflow/platform_compat/), adoption across core communication store and policy modules, install-skills.sh manifest update, and native GitHub Actions windows-latest CI.",
+  "status": "in_progress",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "worker",
+  "assignee": "worker",
+  "createdAt": "2027-01-02",
+  "completedAt": null,
+  "branch": "feat/windows-phase1a-os-primitives",
+  "base_branch": "main",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    "plugins/t3-workflow/communication/store.py",
+    "plugins/t3-workflow/communication/group_store.py",
+    "plugins/t3-workflow/policy/preferences.py",
+    "plugins/t3-workflow/policy/process_identity.py",
+    "plugins/t3-workflow/policy/run_watch.py",
+    "plugins/t3-workflow/policy/stale_run.py",
+    "plugins/t3-workflow/policy/test_gate.py",
+    "plugins/t3-workflow/policy/invocation_error.py",
+    "plugins/t3-workflow/policy/heavy_build.py",
+    "plugins/t3-workflow/scripts/install-skills.sh",
+    "plugins/t3-workflow/tests/test_observation_isolation.py"
+  ],
+  "notes": "Stage 3 CR Cycle 1 converged on 42dc8ea19ec7 (16/17 classes fixed; C3 PowerShell-vs-CRT apostrophe edge case accepted as documented P2 risk deferred to Phase 3 Windows hook integration). TDD Section D contract-stub replay verified 11/11 Red->Green; 475/475 task-scoped final-gate tests green on 42dc8ea19ec7. Advancing HEAD for clean Step 8 verify-final-gate --require-verified.",
+  "meta": {
+    "github_issue": "70",
+    "github_issue_url": "https://github.com/kenxcomp/yoyo/issues/70",
+    "github_issue_comment_url": "https://github.com/kenxcomp/yoyo/issues/70#issuecomment-8298419850",
+    "phase": "1a"
+  }
+}

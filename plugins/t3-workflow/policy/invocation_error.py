@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 
+from platform_compat import is_symlink_or_reparse_point, is_windows, normalize_executable_name
 from policy import BUILD, VERIFICATION
 
 TIER_ORDER = ("non-test", "focused", "task-full", "repo-wide")
@@ -133,15 +134,166 @@ _RUNNER_PROFILES = {
 }
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_ASSIGN_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _UNSAFE_ENV_SPLIT_RE = re.compile(r"[#\\$;|&\n\r`]")
 _MAX_ENV_SPLIT_EXPANSIONS = 4
+_WIN_EXEC_PREFIX_RE = re.compile(r"""^(?:[A-Za-z]:\\|\\\\[^\s\\/"']+\\[^\s\\/"']+)""")
+
+
+def _leading_executable_slice(command):
+    """Return the command slice starting at the leading executable token (skipping leading whitespace and KEY=VAL)."""
+    n = len(command)
+    i = 0
+    while i < n:
+        while i < n and command[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            return ""
+        m = _ENV_ASSIGN_PREFIX_RE.match(command, i)
+        if not m:
+            break
+        j = m.end()
+        while j < n and command[j] not in " \t\r\n;&|":
+            ch = command[j]
+            if ch == "'":
+                end = command.find("'", j + 1)
+                if end == -1:
+                    return ""
+                j = end + 1
+            elif ch == '"':
+                j += 1
+                while j < n and command[j] != '"':
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                    else:
+                        j += 1
+                if j >= n:
+                    return ""
+                j += 1
+            elif ch == "\\" and j + 1 < n:
+                j += 2
+            else:
+                j += 1
+        if j < n and command[j] not in " \t\r\n":
+            return ""
+        i = j
+    return command[i:]
+
+
+def resolve_command_dialect(command="", *, dialect=None):
+    """Resolve the command parsing dialect ('posix' or 'windows') once at a command-string boundary."""
+    if dialect in ("posix", "windows"):
+        return dialect
+    if dialect is not None:
+        raise ValueError(f"unknown command dialect: {dialect}")
+    if is_windows():
+        return "windows"
+    if isinstance(command, str) and "\\" in command:
+        lead = _leading_executable_slice(command)
+        if lead and lead[0] in ('"', "'"):
+            lead = lead[1:]
+        if lead and _WIN_EXEC_PREFIX_RE.match(lead):
+            return "windows"
+    return "posix"
+
+
+def scan_windows_backslashes(text, index, *, in_double=False, allow_dir_trailing_bs=False):
+    """Apply Microsoft CommandLineToArgvW 2n/2n+1 backslash-before-quote rules (inside and outside double quotes).
+
+    Returns `(next_index, decoded_text, consumed_quote)`:
+    - Run of `bs` backslashes NOT followed by `"`: emits all `bs` backslashes literally.
+    - Run of `bs` backslashes immediately followed by `"`:
+      * When `in_double` and `allow_dir_trailing_bs` and `bs == 1` and the char after `"` is end/delimiter,
+        treat the single trailing `\\` before closing `"` in a `cd`/`pushd` directory operand as literal `\\`
+        leaving `"` to close the quote.
+      * Otherwise (standard CommandLineToArgvW, exact inverse of `subprocess.list2cmdline`), emit
+        `"\\\\" * (bs // 2)` plus `'"'` when `bs` is odd (consuming `"` without toggling `in_double`).
+    """
+    n = len(text)
+    end = index
+    while end < n and text[end] == "\\":
+        end += 1
+    bs = end - index
+    if end >= n or text[end] != '"':
+        return end, "\\" * bs, False
+    if (
+        in_double
+        and allow_dir_trailing_bs
+        and bs == 1
+        and (index + 2 >= n or text[index + 2] in " \t\r\n;|&")
+    ):
+        return index + 1, "\\", False
+    slashes = "\\" * (bs // 2)
+    if bs % 2 == 1:
+        return end + 1, slashes + '"', True
+    return end, slashes, False
+
+
+def split_shell_tokens(segment, *, dialect=None):
+    """Split a shell command segment into words under the resolved POSIX or Windows dialect."""
+    if not segment:
+        return []
+    eff = resolve_command_dialect(segment, dialect=dialect)
+    if eff == "posix":
+        try:
+            return shlex.split(segment, posix=True)
+        except ValueError:
+            return segment.split()
+    tokens, buf, has_tok = [], [], False
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch in " \t\r\n":
+            if has_tok:
+                tokens.append("".join(buf))
+                buf, has_tok = [], False
+            i += 1
+            continue
+        if ch == "\\":
+            nxt, decoded, _ = scan_windows_backslashes(segment, i, in_double=False, allow_dir_trailing_bs=False)
+            buf.append(decoded)
+            has_tok = True
+            i = nxt
+            continue
+        if ch == "'":
+            end = segment.find("'", i + 1)
+            if end == -1:
+                return segment.split()
+            buf.append(segment[i + 1 : end])
+            has_tok = True
+            i = end + 1
+            continue
+        if ch == '"':
+            is_dir_operand = bool(tokens) and tokens[0].lower() in ("cd", "pushd")
+            i += 1
+            has_tok = True
+            while i < n and segment[i] != '"':
+                if segment[i] == "\\":
+                    nxt, decoded, _ = scan_windows_backslashes(
+                        segment, i, in_double=True, allow_dir_trailing_bs=is_dir_operand
+                    )
+                    buf.append(decoded)
+                    i = nxt
+                    continue
+                buf.append(segment[i])
+                i += 1
+            if i >= n:
+                return segment.split()
+            i += 1
+            continue
+        buf.append(ch)
+        has_tok = True
+        i += 1
+    if has_tok:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def is_python_executable(prog_name):
     """Single SSOT Python interpreter filename predicate shared by test_gate and invocation_error (C5)."""
-    return bool(isinstance(prog_name, str) and _PYTHON_BIN_RE.match(os.path.basename(prog_name).lower()))
+    return bool(isinstance(prog_name, str) and _PYTHON_BIN_RE.match(normalize_executable_name(prog_name)))
 
 
 def expand_env_split_string(token, next_token=None):
@@ -237,7 +389,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
             env_overrides[k] = v
             idx += 1
             continue
-        base = os.path.basename(tok).lower() if tok else ""
+        base = normalize_executable_name(tok) if tok else ""
         if base == "env":
             env_start = idx
             idx += 1
@@ -431,26 +583,24 @@ def parse_python_invocation(rest):
     return "interactive", None, []
 
 
-def detect_runner(exec_argv=None, command=None):
+def detect_runner(exec_argv=None, command=None, *, dialect=None):
     """Identify the top-level CLI runner from exec_argv or command string via shared SSOT wrapper peeler (C5, C11)."""
     tokens = []
     if isinstance(exec_argv, (list, tuple)) and exec_argv:
         tokens = [str(x) for x in exec_argv]
     elif isinstance(command, str) and command.strip():
         cleaned = command.strip()
+        eff_dialect = resolve_command_dialect(cleaned, dialect=dialect)
         while True:
             nxt = _LEADING_CD_RE.sub("", cleaned, count=1)
             if nxt == cleaned:
                 break
             cleaned = nxt.strip()
-        try:
-            tokens = shlex.split(cleaned)
-        except ValueError:
-            tokens = cleaned.split()
+        tokens = split_shell_tokens(cleaned, dialect=eff_dialect)
     _cwd, _env, rem, aborted = peel_command_wrappers(tokens, peel_xcrun_exec_flags=True, expand_env_split=True)
     if aborted or not rem or not rem[0]:
         return "wrapper"
-    prog = os.path.basename(rem[0]).lower()
+    prog = normalize_executable_name(rem[0])
     rest = rem[1:]
     if prog in ("pytest", "py.test"):
         return "pytest"
@@ -471,7 +621,7 @@ def detect_runner(exec_argv=None, command=None):
     if prog in ("npx", "bunx") and rest:
         sub_tokens = peel_npx_flags(rest)
         if sub_tokens:
-            sub = os.path.basename(sub_tokens[0]).lower()
+            sub = normalize_executable_name(sub_tokens[0])
             if sub in ("jest", "vitest"):
                 return sub
         return "wrapper"
@@ -652,7 +802,7 @@ def verify_legacy_evidence_file(
 ):
     """Verify explicit runner-scoped pre-execution proof file for --reclassify-legacy (I-26, C11)."""
     p = Path(evidence_path)
-    if not p.exists() or p.is_symlink() or not p.is_file():
+    if not p.exists() or is_symlink_or_reparse_point(p) or not p.is_file():
         raise ValueError("LEGACY_EVIDENCE_INVALID: --evidence-file must be an existing regular non-symlink file")
     raw_bytes = p.read_bytes()
     if not raw_bytes.strip():
@@ -849,6 +999,9 @@ class _Launch:
         self._is_reaped = True
         return self.proc.wait()
 
+    def cleanup_after_exit(self):
+        """No-op on POSIX; Windows overrides this to terminate remaining job processes before pipe joins."""
+
     def discard(self):
         """End a launcher that got no orders."""
         self.close()
@@ -859,7 +1012,9 @@ class _Launch:
 
 def _forwarded_signals():
     """A hangup of the terminal does not reach the session of the command by itself. Under nohup it must not."""
-    hangup = (signal.SIGHUP,) if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN else ()
+    hangup = ()
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        hangup = (signal.SIGHUP,)
     return (signal.SIGTERM, signal.SIGINT, *hangup)
 
 
@@ -876,11 +1031,19 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
     out, err = streams or (getattr(sys.stdout, "buffer", sys.stdout), sys.stderr)
     started = time.monotonic()
     runner = runner or detect_runner(exec_argv=exec_argv)
-    orders = _orders(exec_argv, env)
-    try:
-        launch = _Launch(cwd, start_new_session)
-    except OSError as exc:
-        return _spawn_failure(exc, started, runner, err)
+    if is_windows():
+        from platform_compat import _win32_launch
+        orders = None
+        try:
+            launch = _win32_launch.WindowsLaunch(exec_argv, cwd=cwd, env=env, start_new_session=start_new_session)
+        except OSError as exc:
+            return _spawn_failure(exc, started, runner, err)
+    else:
+        orders = _orders(exec_argv, env)
+        try:
+            launch = _Launch(cwd, start_new_session)
+        except OSError as exc:
+            return _spawn_failure(exc, started, runner, err)
     previous = {signum: signal.signal(signum, launch.forward) for signum in _forwarded_signals()}
 
     def restore_signals():
@@ -974,6 +1137,7 @@ def _tee(launch, started, runner, on_running, restore_signals, streams, watch=No
     else:
         exec_rc = launch.wait()
     restore_signals()
+    launch.cleanup_after_exit()
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
 

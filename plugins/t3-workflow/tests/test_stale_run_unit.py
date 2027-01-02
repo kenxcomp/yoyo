@@ -219,7 +219,8 @@ class TimeLimits(GateFixture):
                     result = stale_run.cancel_run(self.repo, "run", stale_run.NEWER_STATE, seconds=limit,
                                                   system=self.clock)
                 self.assertEqual(result["status"], stale_run.INCOMPLETE)
-                self.assertEqual([signum for signum, _ in sent], [signal.SIGTERM, signal.SIGKILL])
+                from platform_compat import FORCE_SIGNAL, GRACEFUL_SIGNAL
+                self.assertEqual([signum for signum, _ in sent], [GRACEFUL_SIGNAL, FORCE_SIGNAL])
                 for (_, moment), expected in zip(sent, times):
                     self.assertAlmostEqual(moment, expected, delta=stale_run.POLL_SECONDS + 0.01)
                 self.assertLessEqual(self.clock.now - began, limit + stale_run.POLL_SECONDS)

@@ -1,6 +1,5 @@
 """Timeouts of `t3-test-gate.py run`: limits, activity, bounded output, report, and the end and record of a run."""
 import contextlib
-import fcntl
 import io
 import json
 import os
@@ -932,9 +931,10 @@ class EndOfRun(StoredGate):
         self.assertEqual((end.group_ended, end.signals, launch.forwarded), (False, [], []))
 
     def test_unmanaged_child_is_signalled_by_its_parent(self):
+        from platform_compat import FORCE_SIGNAL, GRACEFUL_SIGNAL
         self.seen, launch = [LOST], FakeLaunch(ends=False)
         end = self.end(launch, run_id=None)
-        self.assertEqual(launch.forwarded, [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(launch.forwarded, [GRACEFUL_SIGNAL, FORCE_SIGNAL])
         self.assertEqual((end.signals, end.has_marker, self.saves), (["SIGTERM", "SIGKILL"], False, []))
 
     def test_busy_state_delays_the_signal_only_for_a_moment(self):
@@ -1161,6 +1161,7 @@ class CommandLine(unittest.TestCase):
         self.assertNotIn(b"T3_TEST_GATE", process.stderr.read())
 
     def test_full_stderr_does_not_hold_the_start(self):
+        import fcntl
         source, target = os.pipe()
         self.addCleanup(os.close, source)
         self.addCleanup(os.close, target)
