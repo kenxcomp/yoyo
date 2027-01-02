@@ -39,19 +39,28 @@ HELPER = {
         "tests/sidebar_support.py": "SidebarFixture",
         "tests/stale_run_support.py": "GateFixture",
         "tests/standing_group_support.py": "GroupFixture",
+        "tests/test_cleanup_preferences_unit.py": "Profiles",
         "tests/test_drift.py": "DriftAndWatchdogTest",
         "tests/test_flow.py": "FlowFixture",
         "tests/test_groups.py": "ProjectGroupInvariantsTest",
         "tests/test_install.py": "Installation",
         "tests/test_invocation_error.py": "TestInvocationErrorAC8",
+        "tests/test_invocation_error_native.py": "NativeInvocationEvidence",
         "tests/test_kenotex_signal.py": "KenotexSignalTest",
+        "tests/test_platform_compat_core.py": "PlatformCore",
+        "tests/test_platform_compat_locks.py": "PlatformLocks",
+        "tests/test_platform_compat_process.py": "NativeLaunch",
+        "tests/test_platform_compat_security.py": "PlatformSecurity",
+        "tests/test_platform_compat_unit.py": "PlatformCompatUnitBase",
         "tests/test_policy.py": "Policy",
+        "tests/test_preferences_native.py": "NativePreferences",
         "tests/test_reconcile.py": "ReconcileSuiteTest",
         "tests/test_sidebar_unit.py": "RepositoryCase",
         "tests/test_standing_store.py": "StandingCase",
         "tests/test_stop_guard.py": "StopGuardSuiteTest",
         "tests/test_test_gate.py": "WorkflowTestGateIntegrationTests",
         "tests/test_transport.py": "TransportSuiteTest",
+        "tests/test_windows_ci_manifest.py": "WindowsCiManifest",
         "tests/observation_support.py": "ObservationFixture",
         "tests/test_wip_unit.py": "StoreCase",
     }.items()},
@@ -76,6 +85,10 @@ EXEMPT = {WORKFLOW + path: (tuple(classes.split()), reason) for path, classes, r
      "compares the reference with the code in memory, every CLI child has its own HOME"),
     ("tests/test_native_bridge_unit.py", "Framing Leases Detection Confirming", "in-memory parsers, leases and confirmations"),
     ("tests/test_peer_inquiry_unit.py", "CanonicalIds ClosedShapes Gates Probing", "validators and resource probes"),
+    ("tests/test_platform_compat_process.py", "ProcessContracts",
+     "pure in-memory observe table, signal delivery, and fake-launch timeout contracts"),
+    ("tests/test_process_identity_native.py", "NativeProcessIdentity",
+     "pure in-memory synthetic process ownership proofs"),
     ("tests/test_project_groups.py", "BootstrapStrategyInheritanceTest", "setUp sets its own temporary HOME first"),
     ("tests/test_retirement_listing_unit.py", "RunCounts Pages ActiveChildren Projects RecordedProjects Unit",
      "read-only inventory and in-memory projections"),
@@ -264,7 +277,7 @@ def entry_points():
                               "node_modules", "__pycache__"} and not part.startswith(".")]
         for name in names:
             path = Path(directory, name)
-            relative = str(path.relative_to(PLUGINS))
+            relative = path.relative_to(PLUGINS).as_posix()
             if name.startswith("test") and path.suffix in {".py", ".sh", ".mjs", ".js", ".pl"}:
                 if relative not in NON_TEST and not any(part in name for part in ("visual-judge", "visual_judge")):
                     yield relative
@@ -272,7 +285,7 @@ def entry_points():
 
 def python_sources():
     paths = {path for path in entry_points() if path.endswith(".py")} | HELPER.keys()
-    paths.update(str(path.relative_to(PLUGINS)) for path in (ROOT / "tests").glob("*support.py"))
+    paths.update(path.relative_to(PLUGINS).as_posix() for path in (ROOT / "tests").glob("*support.py"))
     return {path: ast.parse((PLUGINS / path).read_text(encoding="utf-8")) for path in paths}
 
 
