@@ -17,6 +17,7 @@ import types
 import unittest
 from unittest import mock
 
+from communication import state as comm_state
 from home_isolation import isolate_home
 import platform_compat
 from platform_compat import (
@@ -411,8 +412,9 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
         self.assertIn("PF-1", str(ctx.exception))
 
     def test_resolve_windows_executable_root_relative_cwd_drive_and_dotted_explicit(self):
-        # C17: root-relative explicit paths and root-relative PATH entries bind to cwd's drive,
-        # not the caller's process drive; explicit dotted non-PATHEXT paths also probe PATHEXT.
+        # C17: root-relative explicit paths and root-relative PATH entries bind to cwd's volume root
+        # (drive, standard UNC, extended-length drive, extended-length UNC), not the caller's process drive;
+        # explicit dotted non-PATHEXT paths also probe PATHEXT.
         virtual_files = {
             r"C:\tools\python.exe",
             r"C:\bin\tool.exe",
@@ -421,6 +423,16 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
             r"D:\work\Scripts\python3.13.exe",
             r"D:\work\sub\app.exe",
             r"\\srv\share\tool.exe",
+            r"\\fileserver\repo\tools\python.exe",
+            r"\\fileserver\repo\python.exe",
+            r"\\fileserver\repo\bin\tool.exe",
+            r"\\?\D:\tools\python.exe",
+            r"\\?\D:\python.exe",
+            r"\\?\D:\bin\tool.exe",
+            r"\\?\D:\work\sub\child\app.exe",
+            r"\\?\UNC\fileserver\repo\tools\python.exe",
+            r"\\?\UNC\fileserver\repo\python.exe",
+            r"\\?\UNC\fileserver\repo\bin\tool.exe",
         }
         probed = []
 
@@ -447,6 +459,48 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
             )
             self.assertIn(r"D:\bin\tool.exe", probed)
             self.assertFalse(any(p.startswith("C:") or p.startswith("\\bin") for p in probed))
+
+            # C17 extended matrix: standard UNC, extended-length drive, and extended-length UNC roots.
+            for cwd_str, root in (
+                (r"\\fileserver\repo\sub", r"\\fileserver\repo"),
+                (r"\\?\D:\work\sub", r"\\?\D:"),
+                (r"\\?\UNC\fileserver\repo\sub", r"\\?\UNC\fileserver\repo"),
+            ):
+                with self.subTest(cwd=cwd_str):
+                    probed.clear()
+                    self.assertEqual(
+                        resolve_windows_executable([r"\tools\python.exe"], cwd=cwd_str, env=env),
+                        f"{root}\\tools\\python.exe",
+                    )
+                    self.assertEqual(probed, [f"{root}\\tools\\python.exe"])
+
+                    probed.clear()
+                    self.assertEqual(
+                        resolve_windows_executable(["/tools/python.exe"], cwd=cwd_str, env=env),
+                        f"{root}\\tools\\python.exe",
+                    )
+                    self.assertEqual(probed, [f"{root}\\tools\\python.exe"])
+
+                    probed.clear()
+                    self.assertEqual(
+                        resolve_windows_executable([r"\python.exe"], cwd=cwd_str, env=env),
+                        f"{root}\\python.exe",
+                    )
+                    self.assertEqual(probed, [f"{root}\\python.exe"])
+
+                    probed.clear()
+                    self.assertEqual(
+                        resolve_windows_executable(["tool"], cwd=cwd_str, env=env),
+                        f"{root}\\bin\\tool.exe",
+                    )
+                    self.assertIn(f"{root}\\bin\\tool.exe", probed)
+                    self.assertTrue(all(p.startswith(root + "\\") for p in probed))
+
+            # Drive-relative against extended-length drive cwd preserves \\?\D: prefix.
+            self.assertEqual(
+                resolve_windows_executable([r"d:child\app.exe"], cwd=r"\\?\D:\work\sub", env=env),
+                r"\\?\D:\work\sub\child\app.exe",
+            )
 
             # Explicit dotted non-PATHEXT path probes exact then PATHEXT variants.
             probed.clear()
@@ -476,6 +530,38 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
             resolve_windows_executable(["Scripts/python3.13"], cwd=self.tmp, env={"PATH": "", "PATHEXT": ".EXE;.CMD"}),
             str(py313),
         )
+
+    def test_windows_env_case_insensitive_last_wins_resolver_and_env_block(self):
+        # C18: mixed-case PATH/Path (e.g. {**os.environ, **exec_env}) uses case-insensitive
+        # last-wins semantics in both resolve_windows_executable and _win32_launch._build_env_block.
+        global_dir = self.tmp / "global_bin"
+        venv_dir = self.tmp / "venv_bin"
+        global_dir.mkdir()
+        venv_dir.mkdir()
+        (global_dir / "python.exe").write_bytes(b"MZ")
+        venv_py = venv_dir / "python.exe"
+        venv_py.write_bytes(b"MZ")
+
+        env = {
+            "PATH": str(global_dir),
+            "PATHEXT": ".COM",
+            "Path": str(venv_dir),
+            "pathext": ".EXE;.CMD",
+        }
+        self.assertEqual(
+            process.normalize_windows_env(env),
+            {"Path": str(venv_dir), "pathext": ".EXE;.CMD"},
+        )
+        self.assertEqual(process._env_ci(env, "PATH"), str(venv_dir))
+        self.assertEqual(process._env_ci(env, "PATHEXT"), ".EXE;.CMD")
+        self.assertEqual(resolve_windows_executable(["python"], cwd=self.tmp, env=env), str(venv_py))
+
+        env_buf = _win32_launch._build_env_block(env)
+        entries = [entry for entry in env_buf[:].split("\0") if entry]
+        path_entries = [entry for entry in entries if entry.split("=", 1)[0].lower() == "path"]
+        pathext_entries = [entry for entry in entries if entry.split("=", 1)[0].lower() == "pathext"]
+        self.assertEqual(path_entries, [f"Path={venv_dir}"])
+        self.assertEqual(pathext_entries, ["pathext=.EXE;.CMD"])
 
 
 class LocksAndSecurityPosixUnitTests(PlatformCompatUnitBase):
@@ -1068,6 +1154,78 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
         self.assertEqual(test_gate._detect_segment_tampering(sh_cmd, sh_toks, child_ctx)[0],
                          "CHILD_WORKTREE_CANNOT_UNLOCK")
 
+    def test_communication_state_git_scopes_quotepath_to_rev_parse_and_decodes_status(self):
+        # C19: communication/state.py:git() passes -c core.quotepath=false only for rev-parse,
+        # keeping Git's default octal escaping on status --porcelain so non-UTF-8 paths never fail decoding.
+        repo = self.tmp / "c19_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True, timeout=10)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.invalid"], check=True, capture_output=True, timeout=10)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True, timeout=10)
+        (repo / "init.txt").write_text("ok\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True, timeout=10)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True, capture_output=True, timeout=10)
+
+        seen_cmds = []
+        real_run = subprocess.run
+
+        def spy_run(cmd, *args, **kwargs):
+            seen_cmds.append(tuple(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(comm_state.subprocess, "run", side_effect=spy_run):
+            top = comm_state.git(repo, "rev-parse", "--show-toplevel")
+            self.assertEqual(Path(top).resolve(), repo.resolve())
+            self.assertEqual(seen_cmds[-1][:4], ("git", "-c", "core.quotepath=false", "rev-parse"))
+
+            clean = comm_state.git(repo, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+            self.assertEqual(clean, "")
+            self.assertNotIn("core.quotepath=false", seen_cmds[-1])
+            self.assertEqual(seen_cmds[-1][:2], ("git", "status"))
+
+            # On filesystems that allow raw non-UTF-8 bytes (e.g. Linux POSIX), verify live status decoding.
+            raw_non_utf8 = None
+            if os.name == "posix":
+                candidate_bytes = os.fsencode(repo) + b"/legacy-\xff.txt"
+                try:
+                    fd = os.open(candidate_bytes, os.O_CREAT | os.O_WRONLY, 0o600)
+                    os.close(fd)
+                    raw_non_utf8 = candidate_bytes
+                except (OSError, ValueError):
+                    raw_non_utf8 = None
+            if raw_non_utf8 is not None:
+                try:
+                    dirty_raw = comm_state.git(
+                        repo, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"
+                    )
+                    self.assertTrue(dirty_raw)
+                    self.assertIn(r"\377", dirty_raw)
+                    self.assertNotIn("core.quotepath=false", seen_cmds[-1])
+                finally:
+                    os.unlink(raw_non_utf8)
+
+            # Verify live dirty detection on a non-ASCII UTF-8 filename without core.quotepath=false.
+            utf8_file = repo / "状态.txt"
+            utf8_file.write_text("dirty\n", encoding="utf-8")
+            dirty_utf8 = comm_state.git(
+                repo, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"
+            )
+            self.assertTrue(dirty_utf8)
+            self.assertNotIn("core.quotepath=false", seen_cmds[-1])
+
+        # Verify octal-escaped non-UTF-8 porcelain output decodes cleanly and reports dirty on every OS.
+        mocked_cmds = []
+
+        def fake_status_run(cmd, *args, **kwargs):
+            mocked_cmds.append(tuple(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout='?? "legacy-\\377.txt"\n', stderr="")
+
+        with mock.patch.object(comm_state.subprocess, "run", side_effect=fake_status_run):
+            dirty_octal = comm_state.git(repo, "status", "--porcelain")
+        self.assertEqual(dirty_octal, '?? "legacy-\\377.txt"')
+        self.assertNotIn("core.quotepath=false", mocked_cmds[-1])
+        self.assertEqual(mocked_cmds[-1], ("git", "status", "--porcelain"))
+
 
 class Win32BackendContractUnitTests(PlatformCompatUnitBase):
     def test_win32_security_leaf_acl_anchor_equal_walk_bounds_share_flags_and_error_file_exists(self):
@@ -1492,6 +1650,81 @@ class Win32BackendContractUnitTests(PlatformCompatUnitBase):
         self.assertEqual(len(k32_c11b.closed_handles), len(set(k32_c11b.closed_handles)))
         self.assertNotIn(1002, k32_c11b.closed_handles)
         self.assertNotIn(1004, k32_c11b.closed_handles)
+
+    def test_win32_create_private_temp_file_unlinks_staged_file_on_handle_conversion_failure(self):
+        # C20: if _handle_to_file_obj raises after CreateFileW succeeds, the handle/fd is closed
+        # first and the newly created temp file is unlinked while the directory pin is still held.
+        @contextmanager
+        def fake_sa(**_kw):
+            yield _win32_security._SECURITY_ATTRIBUTES(), None, None
+
+        # Case 1: msvcrt.open_osfhandle fails -> CloseHandle(handle) runs, then cand.unlink inside pin.
+        events = []
+        pin_active = [False]
+        created_paths = []
+        k32 = mock.MagicMock()
+
+        def fake_create_file(path, *_a):
+            created_paths.append(Path(path))
+            return 606
+
+        def fake_close_handle(h):
+            events.append(("close_handle", h, pin_active[0]))
+            return 1
+
+        k32.CreateFileW.side_effect = fake_create_file
+        k32.CloseHandle.side_effect = fake_close_handle
+
+        @contextmanager
+        def fake_pin(*_a, **_kw):
+            pin_active[0] = True
+            events.append("pin_enter")
+            try:
+                yield 99
+            finally:
+                pin_active[0] = False
+                events.append("pin_exit")
+
+        real_unlink = Path.unlink
+
+        def tracking_unlink(path_self, missing_ok=False):
+            events.append(("unlink", path_self, pin_active[0], missing_ok))
+            return real_unlink(path_self, missing_ok=missing_ok)
+
+        fake_msvcrt_fail = types.SimpleNamespace(
+            open_osfhandle=mock.Mock(side_effect=OSError("osf conversion failed"))
+        )
+        with mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt_fail}), \
+                mock.patch.object(_win32_security, "_dlls", return_value=(k32, mock.MagicMock())), \
+                mock.patch.object(_win32_security, "_pin_directory_chain", side_effect=fake_pin), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(Path, "unlink", new=tracking_unlink):
+            with self.assertRaisesRegex(OSError, "osf conversion failed"):
+                _win32_security.win32_create_private_temp_file(self.tmp)
+        self.assertEqual(len(created_paths), 1)
+        self.assertEqual(
+            events,
+            ["pin_enter", ("close_handle", 606, True), ("unlink", created_paths[0], True, True), "pin_exit"],
+        )
+
+        # Case 2: os.fdopen fails after open_osfhandle transfers ownership -> os.close(fd), then unlink inside pin.
+        events.clear()
+        created_paths.clear()
+        fake_msvcrt_ok = types.SimpleNamespace(open_osfhandle=mock.Mock(return_value=777))
+        with mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt_ok}), \
+                mock.patch.object(_win32_security, "_dlls", return_value=(k32, mock.MagicMock())), \
+                mock.patch.object(_win32_security, "_pin_directory_chain", side_effect=fake_pin), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(os, "fdopen", side_effect=OSError("fdopen failed")), \
+                mock.patch.object(os, "close", side_effect=lambda fd: events.append(("close_fd", fd, pin_active[0]))), \
+                mock.patch.object(Path, "unlink", new=tracking_unlink):
+            with self.assertRaisesRegex(OSError, "fdopen failed"):
+                _win32_security.win32_create_private_temp_file(self.tmp)
+        self.assertEqual(len(created_paths), 1)
+        self.assertEqual(
+            events,
+            ["pin_enter", ("close_fd", 777, True), ("unlink", created_paths[0], True, True), "pin_exit"],
+        )
 
     @unittest.skipUnless(sys.platform == "win32", "Windows kernel delete sharing")
     def test_win32_pin_directory_blocks_empty_directory_rename_until_released(self):

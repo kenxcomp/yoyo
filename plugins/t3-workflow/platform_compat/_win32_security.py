@@ -489,5 +489,12 @@ def win32_create_private_temp_file(directory, *, anchor=None, prefix=".tmp-", _a
                     if err in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
                         continue
                     raise ctypes.WinError(err)
-                return cand, _handle_to_file_obj(handle, osf_flags=os.O_RDWR | getattr(os, "O_NOINHERIT", 0), mode="wb")
+                try:
+                    return cand, _handle_to_file_obj(handle, osf_flags=os.O_RDWR | getattr(os, "O_NOINHERIT", 0), mode="wb")
+                except BaseException:
+                    try:
+                        cand.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
     raise OSError("failed to allocate unique private temp file")

@@ -7,7 +7,12 @@ import threading
 from types import SimpleNamespace
 
 from .platform_info import is_force_signal, is_graceful_signal
-from .process import build_windows_command_line, format_win32_group_identity, resolve_windows_executable
+from .process import (
+    build_windows_command_line,
+    format_win32_group_identity,
+    normalize_windows_env,
+    resolve_windows_executable,
+)
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 STD_INPUT_HANDLE = wintypes.DWORD(-10).value
@@ -148,7 +153,8 @@ def _prepare_child_stdin(k32):
 def _build_env_block(env):
     if env is None:
         return None
-    items = sorted(((str(k), str(v)) for k, v in env.items()), key=lambda kv: kv[0].upper())
+    normalized = normalize_windows_env(env)
+    items = sorted(((str(k), str(v)) for k, v in normalized.items()), key=lambda kv: kv[0].upper())
     return ctypes.create_unicode_buffer(("".join(f"{k}={v}\0" for k, v in items) + "\0") if items else "\0\0")
 
 

@@ -15,6 +15,9 @@ WIN32_PROC = "win32-proc:"
 
 _GROUP_ID_RE = re.compile(r"^win32-proc:([0-9]+):s([0-9]+):job:([0-9a-fA-F]{8,64})$")
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+_EXT_UNC_ROOT_RE = re.compile(r"^(?:\\\\|//)\?[\\/]UNC[\\/]([^\\/]+)[\\/]([^\\/]+)(?:[\\/]|$)", re.IGNORECASE)
+_EXT_DRIVE_ROOT_RE = re.compile(r"^(?:\\\\|//)\?[\\/]([A-Za-z]:)(?:[\\/]|$)")
+_UNC_ROOT_RE = re.compile(r"^(?:\\\\|//)(?![?.](?:[\\/]|$))([^\\/]+)[\\/]([^\\/]+)(?:[\\/]|$)")
 _BATCH_EXTENSIONS = (".cmd", ".bat")
 _DEFAULT_PATHEXT = (".COM", ".EXE", ".BAT", ".CMD")
 
@@ -126,14 +129,32 @@ def evaluate_windows_observation(facts):
     return ("unknown", False, False, False, reason)
 
 
+def normalize_windows_env(env):
+    """Return a deduplicated env dict preserving key order with case-insensitive last-wins semantics."""
+    if not env:
+        return {}
+    out = {}
+    seen = {}
+    for k, v in env.items():
+        ks = str(k)
+        kl = ks.lower()
+        prev = seen.get(kl)
+        if prev is not None:
+            del out[prev]
+        seen[kl] = ks
+        out[ks] = v
+    return out
+
+
 def _env_ci(env, key):
     if not env:
         return None
     target = key.lower()
+    found = None
     for k, v in env.items():
         if isinstance(k, str) and k.lower() == target:
-            return v
-    return None
+            found = v
+    return found
 
 
 def _parse_pathext(env):
@@ -164,14 +185,39 @@ def _is_explicit_path(prog):
     return "/" in prog or "\\" in prog or (len(prog) >= 2 and prog[1] == ":" and prog[0].isalpha())
 
 
-def _extract_drive(path_str):
+def _extract_volume_root(path_str):
+    """Extract Windows volume root (`\\\\?\\UNC\\srv\\share`, `\\\\?\\C:`, `\\\\srv\\share`, or `C:`)."""
+    m = _EXT_UNC_ROOT_RE.match(path_str)
+    if m:
+        return f"\\\\?\\UNC\\{m.group(1)}\\{m.group(2)}"
+    m = _EXT_DRIVE_ROOT_RE.match(path_str)
+    if m:
+        return f"\\\\?\\{m.group(1)}"
+    m = _UNC_ROOT_RE.match(path_str)
+    if m:
+        return f"\\\\{m.group(1)}\\{m.group(2)}"
     if len(path_str) >= 2 and path_str[1] == ":" and path_str[0].isalpha():
         return path_str[:2]
     return ""
 
 
+def _drive_letter(root_str):
+    if len(root_str) == 2 and root_str[1] == ":" and root_str[0].isalpha():
+        return root_str
+    if len(root_str) == 6 and root_str.startswith("\\\\?\\") and root_str[5] == ":" and root_str[4].isalpha():
+        return root_str[4:]
+    return ""
+
+
 def _join_path_str(base_str, part):
-    if _extract_drive(base_str) or base_str.startswith(("\\\\", "//")):
+    root = _extract_volume_root(base_str)
+    if root:
+        rem = base_str[len(root):]
+        if len(root) > 2 or rem.startswith(("\\", "/")):
+            rel = ntpath.normpath(ntpath.join("\\", rem.lstrip("\\/"), part))
+            return f"{root}{rel}"
+        return ntpath.normpath(ntpath.join(base_str, part))
+    if base_str.startswith(("\\\\", "//")):
         return ntpath.normpath(ntpath.join(base_str, part))
     return str(Path(base_str) / part)
 
@@ -181,7 +227,8 @@ def _split_parent_name(path_str):
     if idx < 0:
         return "", path_str
     parent = path_str[:idx]
-    if len(parent) == 2 and parent[1] == ":":
+    root = _extract_volume_root(parent)
+    if root and len(parent) == len(root):
         parent += path_str[idx]
     elif not parent:
         parent = path_str[idx]
@@ -189,23 +236,27 @@ def _split_parent_name(path_str):
 
 
 def _resolve_windows_path(raw_path, cwd_path):
-    """Resolve explicit executables and PATH entries against `cwd_path`, binding root-relative paths to `cwd`'s drive."""
-    cwd_str = str(cwd_path)
-    cwd_drive = _extract_drive(cwd_str)
+    """Resolve explicit executables and PATH entries against `cwd_path`, binding root-relative paths to `cwd`'s volume root."""
+    cwd_str = os.fspath(cwd_path)
+    cwd_root = _extract_volume_root(cwd_str)
     if not raw_path:
         return cwd_str
     if raw_path.startswith(("\\\\", "//")):
         return raw_path
-    raw_drive = _extract_drive(raw_path)
+    raw_drive = _extract_volume_root(raw_path)
     if raw_drive:
         if len(raw_path) >= 3 and raw_path[2] in ("\\", "/"):
             return raw_path
+        cwd_drive = _drive_letter(cwd_root)
         if cwd_drive and raw_drive.lower() == cwd_drive.lower():
             remainder = raw_path[2:]
             return _join_path_str(cwd_str, remainder) if remainder else cwd_str
         return raw_path
     if raw_path[0] in ("\\", "/"):
-        return f"{cwd_drive}{raw_path}" if cwd_drive else raw_path
+        if cwd_root:
+            tail = raw_path.replace("/", "\\") if ("\\" in cwd_root or "\\" in cwd_str) else raw_path
+            return f"{cwd_root}{tail}"
+        return raw_path
     return _join_path_str(cwd_str, raw_path)
 
 
@@ -252,7 +303,7 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
         raise FileNotFoundError(errno.ENOENT, "empty executable", "")
     prog = str(exec_argv[0])
     _reject_batch_target(prog)
-    search_env = os.environ if env is None else env
+    search_env = normalize_windows_env(os.environ if env is None else env)
     pathext = _parse_pathext(search_env)
     pathext_lower = {e.lower() for e in pathext}
     pathext_variants = []
@@ -260,7 +311,7 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
         for suffix in dict.fromkeys((e, e.lower())):
             if suffix not in pathext_variants:
                 pathext_variants.append(suffix)
-    cwd_path = Path(cwd) if cwd is not None else Path.cwd()
+    cwd_path = os.fspath(cwd) if cwd is not None else os.getcwd()
     _, ext = ntpath.splitext(prog)
     ext_lower = ext.lower()
 

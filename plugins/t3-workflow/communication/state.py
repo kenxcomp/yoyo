@@ -30,7 +30,9 @@ def run(root, *cmd):
 
 
 def git(root, *args):
-    return run(root, "git", "-c", "core.quotepath=false", *args)
+    if args and args[0] == "rev-parse":
+        return run(root, "git", "-c", "core.quotepath=false", *args)
+    return run(root, "git", *args)
 
 
 def common(root):
