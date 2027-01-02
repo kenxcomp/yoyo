@@ -44,7 +44,9 @@ def _is_held_by_another(pause, system, timeout):
     processes = system.snapshot(max(timeout, 0.01))
     if processes and system.own_pid() in processes:
         # The holder never changes its user, and macOS does not tell the start identity of another user's process.
-        if not is_living(processes.get(pid)) or processes[pid].uid != system.own_uid():
+        # An unreadable owner (uid is None on Windows) stays unknown rather than proving the holder ended.
+        proc = processes.get(pid)
+        if not is_living(proc) or (proc.uid is not None and proc.uid != system.own_uid()):
             return False
     elif system.is_absent(pid):
         return False

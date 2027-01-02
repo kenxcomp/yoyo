@@ -21,6 +21,19 @@ from uuid import uuid4
 
 from communication.contracts import ROOT, decode, encode, require
 from communication.state import common, git, project_key
+from platform_compat import (
+    atomic_write_bytes,
+    ensure_private_dir,
+    executable_basename,
+    is_apple_tooling_supported,
+    is_symlink_or_reparse_point,
+    is_windows,
+    normalize_executable_name,
+    read_checked_bytes,
+    run_limited_command,
+    verify_ordinary_parent,
+    windows_unverified_run_guidance,
+)
 # The hook loads this module for each Bash call of an agent, so the modules that only a build, a managed run or a pause
 # needs are imported in the functions that use them.
 from policy import BUILD, VERIFICATION, invocation_error
@@ -186,6 +199,9 @@ def _pgid_is_alive(pgid):
 def _active_run_is_alive(ar):
     if not isinstance(ar, dict):
         return False
+    if is_windows():
+        from policy import process_identity
+        return process_identity.observe(ar).status != process_identity.PROVEN_GONE
     return _pid_is_alive(ar.get("pid")) or _pgid_is_alive(ar.get("pgid"))
 
 
@@ -247,9 +263,9 @@ def validate_policy(data):
 
 
 def _read_safe_json(path):
-    if not path.exists():
+    if not is_symlink_or_reparse_point(path) and not path.exists():
         return None
-    require(not path.is_symlink() and path.is_file(), f"unsafe policy file: {path}")
+    require(not is_symlink_or_reparse_point(path) and path.is_file(), f"unsafe policy file: {path}")
     return decode(path.read_bytes())
 
 
@@ -1000,13 +1016,13 @@ def _executable_words(tokens):
 
 
 def _runs_xcodebuild(words):
-    return bool(words) and os.path.basename(words[0]).lower() == "xcodebuild"
+    return bool(words) and normalize_executable_name(words[0]) == "xcodebuild"
 
 
 def _working_directory(start, tokens):
     """Where `git -C`, `make -C` or `pnpm --dir` works. A suite key keeps the start directory, like a managed run."""
     words = _executable_words(tokens)
-    if words and Path(words[0]).name in ("git", "make", "pnpm"):
+    if words and normalize_executable_name(words[0]) in ("git", "make", "pnpm"):
         for option, value in zip(words[1:], words[2:]):
             if option in ("-C", "--dir") and not _NESTED_RE.search(value):
                 return (start / Path(value).expanduser()).resolve()
@@ -1783,13 +1799,13 @@ def _count_flag_targets(tokens, flags):
 
 
 def _is_managed_cli(tokens):
-    cmd0 = Path(tokens[0]).name
+    cmd0 = executable_basename(tokens[0])
     if cmd0 == HOOK_MARKER:
         return True
-    if not invocation_error.is_python_executable(cmd0):
+    if not invocation_error.is_python_executable(tokens[0]):
         return False
     kind, target, _ = invocation_error.parse_python_invocation(tokens[1:])
-    return bool(kind == "script" and target and Path(target).name == HOOK_MARKER)
+    return bool(kind == "script" and target and executable_basename(target) == HOOK_MARKER)
 
 
 # The plain spelling of a managed call, which certainly starts nothing but the wrapper. The shells can run a command in
@@ -1888,7 +1904,7 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
             return default_tier, rname, 0, hint
 
     # 3. Built-in generic framework detectors.
-    cmd0 = Path(tokens[0]).name
+    cmd0 = normalize_executable_name(tokens[0])
 
     # Never classify Yoyo's own test-gate wrapper invocation as a raw test (exact script position only).
     if _is_managed_cli(tokens):
@@ -1919,7 +1935,7 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
 
     if cmd0 in ("npx", "bunx") and len(tokens) > 1:
         sub_tokens = invocation_error.peel_npx_flags(tokens[1:])
-        if sub_tokens and Path(sub_tokens[0]).name in ("vitest", "jest", "playwright", "mocha"):
+        if sub_tokens and normalize_executable_name(sub_tokens[0]) in ("vitest", "jest", "playwright", "mocha"):
             return classify_segment(" ".join(sub_tokens), sub_tokens, policy)
 
     if cmd0 in ("vitest", "jest", "mocha"):
@@ -2271,17 +2287,23 @@ def classify_command(command, cwd, policy):
 
 # ------------------------------------------------ Cross-Worktree Discovery ----
 
+_ALLOWED_WORKFLOW_STATE_PATHS = ("t3-workflow-state.json", "worktrees/*/t3-workflow-state.json")
+
+
 def _git_info(path):
     try:
         top = Path(git(path, "rev-parse", "--show-toplevel")).resolve(strict=True)
         gdir_raw = git(top, "rev-parse", "--git-dir")
-        gdir = (top / gdir_raw).resolve(strict=True)
+        raw_path = Path(gdir_raw)
+        gdir_unres = raw_path if raw_path.is_absolute() else (top / raw_path)
+        gdir = gdir_unres.resolve(strict=True)
         cdir = common(top)
         head = git(top, "rev-parse", "--verify", "HEAD")
         branch = git(top, "branch", "--show-current")
         return {
             "worktreeRoot": top,
             "gitDir": gdir,
+            "gitDirRaw": gdir_unres,
             "gitCommonDir": cdir,
             "head": head,
             "branch": branch,
@@ -2290,11 +2312,48 @@ def _git_info(path):
         return None
 
 
-def _read_workflow_state_file(path):
-    if not path.is_file() or path.is_symlink():
+def _reanchor_state_path(common_dir, raw_path):
+    """Map an un-resolved state file or gitDir path onto `common_dir` without resolving relative reparse components."""
+    p = Path(raw_path)
+    try:
+        p.relative_to(common_dir)
+        return p
+    except ValueError:
+        pass
+    # Handle OS symlinked prefixes above common_dir (e.g. macOS /var -> /private/var) without resolving tail components.
+    if p.name == "t3-workflow-state.json":
+        parent = p.parent
+        if is_symlink_or_reparse_point(parent):
+            return p
+        try:
+            if parent.resolve(strict=False) == common_dir:
+                return common_dir / "t3-workflow-state.json"
+            if (not is_symlink_or_reparse_point(common_dir / "worktrees")
+                    and parent.parent.resolve(strict=False) == (common_dir / "worktrees")):
+                return common_dir / "worktrees" / parent.name / "t3-workflow-state.json"
+        except OSError:
+            pass
+    return p
+
+
+def _read_workflow_state_file(path, *, anchor=None, allowed_relative_paths=None):
+    p = Path(path)
+    if anchor is not None:
+        p = _reanchor_state_path(Path(anchor), p)
+    try:
+        raw = read_checked_bytes(
+            p,
+            anchor=anchor,
+            allowed_relative_paths=allowed_relative_paths,
+            private_leaf=False,
+            allow_missing=True,
+        )
+    except (ValueError, OSError):
+        return None
+    if raw is None:
         return None
     try:
-        data = decode(path.read_bytes())
+        data = decode(raw)
     except (ValueError, OSError):
         return None
     if not isinstance(data, dict) or data.get("schemaVersion") != 1:
@@ -2332,23 +2391,31 @@ def _worktree_created_epoch(git_dir):
 
 def _active_delegate_marker_matches(common_dir, info):
     marker_dir = common_dir / "t3-test-gate-delegates"
-    if not marker_dir.is_dir() or marker_dir.is_symlink():
+    if is_symlink_or_reparse_point(marker_dir) or not marker_dir.is_dir():
         return None
     now_ep = time.time()
     wt_created = _worktree_created_epoch(info["gitDir"])
     for entry in sorted(marker_dir.iterdir()):
-        if entry.suffix != ".json" or entry.is_symlink() or not entry.is_file():
+        if entry.suffix != ".json" or is_symlink_or_reparse_point(entry) or not entry.is_file():
             continue
         try:
-            marker = decode(entry.read_bytes())
+            raw = read_checked_bytes(entry, anchor=common_dir, private_leaf=is_windows(), allow_missing=True)
+            if raw is None:
+                continue
+            marker = decode(raw)
         except (ValueError, OSError):
             continue
         issued_ep = marker.get("issuedEpoch")
         if not isinstance(issued_ep, (int, float)):
             dt = parse_utc(marker.get("issuedAt", ""))
             issued_ep = dt.timestamp() if dt else 0.0
-        state_path = Path(marker.get("parentStateFile", ""))
-        state = _read_workflow_state_file(state_path)
+        raw_state_file = marker.get("parentStateFile", "")
+        state_path = Path(raw_state_file) if isinstance(raw_state_file, str) and raw_state_file.strip() else None
+        state = (
+            _read_workflow_state_file(state_path, anchor=common_dir, allowed_relative_paths=_ALLOWED_WORKFLOW_STATE_PATHS)
+            if state_path is not None
+            else None
+        )
         if now_ep - issued_ep > DELEGATE_MARKER_TTL_SECONDS or not state or state.get("stage") in ("completed", "cleaned-up"):
             try:
                 entry.unlink(missing_ok=True)
@@ -2405,13 +2472,15 @@ def discover_context(cwd, seen=None):
     cdir = info["gitCommonDir"]
     candidates = []
     root_state = cdir / "t3-workflow-state.json"
-    if root_state.is_file() and not root_state.is_symlink():
+    if not is_symlink_or_reparse_point(root_state) and root_state.is_file():
         candidates.append(root_state)
     wt_dir = cdir / "worktrees"
-    if wt_dir.is_dir() and not wt_dir.is_symlink():
+    if not is_symlink_or_reparse_point(wt_dir) and wt_dir.is_dir():
         for child in sorted(wt_dir.iterdir()):
+            if is_symlink_or_reparse_point(child):
+                continue
             sf = child / "t3-workflow-state.json"
-            if sf.is_file() and not sf.is_symlink():
+            if not is_symlink_or_reparse_point(sf) and sf.is_file():
                 candidates.append(sf)
 
     cur_wt = str(info["worktreeRoot"])
@@ -2419,7 +2488,7 @@ def discover_context(cwd, seen=None):
 
     # Pass 1: registered active child delegates ALWAYS take precedence over any stale local state file!
     for sf in candidates:
-        st = _read_workflow_state_file(sf)
+        st = _read_workflow_state_file(sf, anchor=cdir, allowed_relative_paths=_ALLOWED_WORKFLOW_STATE_PATHS)
         if not st or st.get("stage") in ("completed", "cleaned-up"):
             continue
         ow = st.get("ownership") or {}
@@ -2431,20 +2500,23 @@ def discover_context(cwd, seen=None):
                 return _build_ctx("child-delegate", info, sf, st, matched_by="replay-slot")
 
     # Pass 2: direct host worktree state file (completed & cleaned-up release the worktree cleanly).
-    direct_file = info["gitDir"] / "t3-workflow-state.json"
-    direct_state = _read_workflow_state_file(direct_file)
+    raw_gdir = info.get("gitDirRaw", info["gitDir"])
+    direct_file = raw_gdir / "t3-workflow-state.json"
+    direct_state = _read_workflow_state_file(
+        direct_file, anchor=cdir, allowed_relative_paths=_ALLOWED_WORKFLOW_STATE_PATHS
+    )
     if direct_state is not None:
         if direct_state.get("stage") in ("completed", "cleaned-up"):
             return None
         wt_match = Path(direct_state.get("worktreeRoot", "")).resolve() == info["worktreeRoot"]
         br_match = (not info["branch"]) or (direct_state.get("taskBranch") == info["branch"])
         if wt_match and br_match:
-            return _build_ctx("host", info, direct_file, direct_state)
+            return _build_ctx("host", info, info["gitDir"] / "t3-workflow-state.json", direct_state)
 
     # Pass 3: pre-registration linked-worktree window only.
     if is_linked:
         for sf in candidates:
-            st = _read_workflow_state_file(sf)
+            st = _read_workflow_state_file(sf, anchor=cdir, allowed_relative_paths=_ALLOWED_WORKFLOW_STATE_PATHS)
             if not st or st.get("stage") != "stage2-implementing":
                 continue
             csha = (st.get("mergeState") or {}).get("contractSha", "")
@@ -2472,10 +2544,14 @@ def record_dispatch_marker(host_cwd, role, client_request_id=""):
     ctx = discover_context(host_cwd)
     if not ctx or ctx["role"] != "host":
         return None
-    marker_dir = ctx["info"]["gitCommonDir"] / "t3-test-gate-delegates"
-    marker_dir.mkdir(mode=0o700, exist_ok=True)
-    wt_root = ctx["info"]["gitCommonDir"] / "worktrees"
-    existing_wts = sorted(p.name for p in wt_root.iterdir() if p.is_dir()) if wt_root.is_dir() else []
+    cdir = ctx["info"]["gitCommonDir"]
+    marker_dir = ensure_private_dir(cdir / "t3-test-gate-delegates", create=True, anchor=cdir)
+    wt_root = cdir / "worktrees"
+    existing_wts = (
+        sorted(p.name for p in wt_root.iterdir() if not is_symlink_or_reparse_point(p) and p.is_dir())
+        if (not is_symlink_or_reparse_point(wt_root) and wt_root.is_dir())
+        else []
+    )
     key = hashlib.sha256(f"{ctx['stateFile']}:{role}:{client_request_id}:{time.time_ns()}".encode()).hexdigest()[:24]
     path = marker_dir / f"{key}.json"
     payload = {
@@ -2488,14 +2564,7 @@ def record_dispatch_marker(host_cwd, role, client_request_id=""):
         "issuedAt": now_utc(),
         "issuedEpoch": time.time(),
     }
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=marker_dir, delete=False) as tmp:
-        try:
-            tmp.write(encode(payload))
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    atomic_write_bytes(path, encode(payload).encode("utf-8"), mode=0o600, private=True, anchor=cdir)
     return path
 
 
@@ -2557,7 +2626,7 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
             if m and "t3-workflow-state.json" in m.group(1):
                 return True
 
-    cmd0 = Path(tokens[0]).name if tokens else ""
+    cmd0 = normalize_executable_name(tokens[0]) if tokens else ""
     args = tokens[1:]
     if cmd0 in ("rm", "unlink", "truncate", "tee", "chmod", "chown", "mv"):
         return any("t3-workflow-state.json" in t for t in args)
@@ -2591,7 +2660,7 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         sources = pos if target_dir is not None else pos[:-1]
         if "t3-workflow-state.json" in dest:
             return True
-        if dest and any(Path(s).name == "t3-workflow-state.json" for s in sources):
+        if dest and any(executable_basename(s) == "t3-workflow-state.json" for s in sources):
             base_dir = Path(seg_cwd) if seg_cwd is not None else Path.cwd()
             cand = Path(dest).expanduser()
             resolved_dest = (cand if cand.is_absolute() else (base_dir / cand)).resolve()
@@ -3036,19 +3105,7 @@ LOCK_IS_BUSY = "the state lock is busy"
 
 def _run_limited(args, *, cwd, env, seconds):
     """Run a command and end its whole group at the limit, so that no part of it writes later."""
-    with subprocess.Popen(args, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True) as proc:
-        try:
-            out, err = proc.communicate(timeout=seconds)
-        except BaseException:
-            # An interrupted communicate() can have reaped the child. Its ID can then belong to another group.
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-            raise
-    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+    return run_limited_command(args, cwd=cwd, env=env, seconds=seconds)
 
 
 def _save_test_gate_cas(worktree_root, tg, expected_revision, seconds=None):
@@ -3061,7 +3118,10 @@ def _save_test_gate_cas(worktree_root, tg, expected_revision, seconds=None):
     ]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     if seconds is None:
-        proc = subprocess.run(args, cwd=worktree_root, capture_output=True, text=True, timeout=20, env=env)
+        proc = subprocess.run(
+            args, cwd=worktree_root, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=20, env=env,
+        )
     else:
         # The helper needs a moment beside its wait for the lock.
         env["T3_WF_LOCK_WAIT_MS"] = str(max(0, int(seconds * 1000)))
@@ -3443,10 +3503,14 @@ def release_unstarted_run(cwd, *, run_id):
 
 def _unverified_run(ar, reason):
     pid, pgid = ar.get("pid") or 0, ar.get("pgid") or 0
+    if is_windows():
+        inspect_hint = windows_unverified_run_guidance(pid, pgid)
+    else:
+        inspect_hint = f"ps -A -o pid,ppid,pgid,uid,lstart,command | awk '$1=={pid} || $3=={pgid}'"
     return ValueError(
         f"ACTIVE_RUN_UNVERIFIED: activeRun {ar['runId']} (pid={pid}, pgid={pgid}) is not proven to be yours or to have "
-        f"ended, so nothing was signalled: {reason}. Inspect it with: ps -A -o pid,ppid,pgid,uid,lstart,command | "
-        f"awk '$1=={pid} || $3=={pgid}'. End what is left of it yourself, then repeat abort-run without --kill"
+        f"ended, so nothing was signalled: {reason}. Inspect it with: {inspect_hint}. "
+        "End what is left of it yourself, then repeat abort-run without --kill"
     )
 
 
@@ -3732,7 +3796,7 @@ def end_timed_out_run(launch, watch, *, cwd=None, run_id=None, evidence_kind=VER
             run[key] = identity
     limit = stale_run.Limit(1.0, system)
     members = limit.observe(run).members
-    processes = system.group_rows(pgid, 1.0)
+    processes = system.run_group_rows(run, 1.0)
     frozen = watch.freeze()
     termination = {**frozen, "phase": "terminating", "evidenceKind": evidence_kind, "planningBaseline": is_planning,
                    "members": [{"pid": pid, "start": start} for pid, start in members]}
@@ -3770,7 +3834,10 @@ def end_timed_out_run(launch, watch, *, cwd=None, run_id=None, evidence_kind=VER
         pass
     if launch.has_ended():
         launch.wait()
-        has_ended = has_ended or system.is_absent(pgid, is_group=True)
+        if hasattr(launch, "is_job_empty"):
+            has_ended = has_ended or launch.is_job_empty()
+        else:
+            has_ended = has_ended or system.is_run_absent(run)
     termination = dict(termination, members=[{"pid": pid, "start": start} for pid, start in members])
     notify("timeout-ended")
     return end._replace(termination=termination, group_ended=has_ended, signals=sent,
@@ -4305,17 +4372,10 @@ def format_hook_response(harness, allowed, block_message="", notice=None):
 # -------------------------------------------- Idempotent Hook Installer ----
 
 def _atomic_write_json(path, data):
-    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    require(not path.is_symlink(), f"refusing symlink config: {path}")
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
-        try:
-            json.dump(data, tmp, ensure_ascii=False, indent=2)
-            tmp.write("\n")
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    verify_ordinary_parent(path)
+    require(not is_symlink_or_reparse_point(path), f"refusing symlink config: {path}")
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(path, payload, mode=0o644, private=False)
 
 
 def _hook_command_for(harness, script_path):
@@ -4333,8 +4393,8 @@ def _is_yoyo_hook_entry(entry):
 def _install_claude_or_codex(config_path, harness, script_path, mode):
     expected_cmd = _hook_command_for(harness, script_path)
     exists = config_path.exists()
-    if exists:
-        require(not config_path.is_symlink() and config_path.is_file(), f"unsafe config path: {config_path}")
+    if exists or is_symlink_or_reparse_point(config_path):
+        require(not is_symlink_or_reparse_point(config_path) and config_path.is_file(), f"unsafe config path: {config_path}")
         raw = config_path.read_text(encoding="utf-8").strip()
         data = json.loads(raw) if raw else {}
         require(isinstance(data, dict), f"config root must be JSON object: {config_path}")
@@ -4413,8 +4473,8 @@ def _install_claude_or_codex(config_path, harness, script_path, mode):
 def _install_antigravity(config_path, script_path, mode):
     expected_cmd = _hook_command_for("antigravity", script_path)
     exists = config_path.exists()
-    if exists:
-        require(not config_path.is_symlink() and config_path.is_file(), f"unsafe config path: {config_path}")
+    if exists or is_symlink_or_reparse_point(config_path):
+        require(not is_symlink_or_reparse_point(config_path) and config_path.is_file(), f"unsafe config path: {config_path}")
         raw = config_path.read_text(encoding="utf-8").strip()
         data = json.loads(raw) if raw else {}
         require(isinstance(data, dict), f"config root must be JSON object: {config_path}")

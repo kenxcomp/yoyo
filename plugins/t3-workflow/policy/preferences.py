@@ -1,12 +1,24 @@
 """Scoped workflow choices are separate from role overrides and model receipts."""
 from contextlib import contextmanager
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
 from pathlib import Path
 import re
-import tempfile
 
 from communication.contracts import decode, digest, encode, require
+from platform_compat import (
+    acquire_file_lock,
+    atomic_write_bytes,
+    ensure_anchor_dir,
+    ensure_private_dir,
+    is_symlink_or_reparse_point,
+    is_windows,
+    open_checked_lock_file,
+    read_checked_bytes,
+)
 
 SCOPES = ("global", "project", "thread", "task")
 TIERS = ("direct", "standard", "deep", "critical")
@@ -21,8 +33,12 @@ WIP_CAP = "wipCap"
 WIP_DEFAULT, WIP_MAX = 3, 1024
 
 
+def _anchor():
+    return Path.home() / ".config"
+
+
 def _path():
-    return Path.home() / ".config/t3-workflow/strategy.json"
+    return _anchor() / "t3-workflow" / "strategy.json"
 
 
 def _validate_ui_prompt(value):
@@ -53,11 +69,24 @@ def _known_layer(layer):
 def _read_raw():
     """Return the stored bytes, or None without a file. An unsafe path always raises."""
     path = _path()
-    require(not path.parent.is_symlink() and not path.is_symlink(), "unsafe strategy path")
+    if is_windows():
+        home = Path.home()
+        anchor = _anchor()
+        if (is_symlink_or_reparse_point(home) or is_symlink_or_reparse_point(anchor)
+                or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+            raise ValueError("unsafe strategy path")
+        try:
+            return read_checked_bytes(
+                path, anchor=anchor, private_leaf=False, allow_missing=True, reject_untrusted_write=True
+            )
+        except ValueError as exc:
+            raise ValueError("unsafe strategy path") from exc
+    require(not is_symlink_or_reparse_point(path.parent) and not is_symlink_or_reparse_point(path),
+            "unsafe strategy path")
     try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
+        return read_checked_bytes(path, anchor=None, private_leaf=False, allow_missing=True)
+    except ValueError as exc:
+        raise ValueError("unsafe strategy path") from exc
 
 
 def _parse(raw, *, lenient_metrics=False):
@@ -117,14 +146,14 @@ def read_launch_preferences(keys):
 
 
 def _write_atomic(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        try:
-            tmp.write(encode(data).encode())
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    atomic_write_bytes(
+        path,
+        encode(data).encode(),
+        mode=0o600,
+        private=True,
+        anchor=_anchor() if is_windows() else None,
+        replace_fn=os.replace,
+    )
 
 
 @contextmanager
@@ -133,12 +162,24 @@ def locked_strategy(wait=None):
 
     wait: seconds until a held lock is reported as busy."""
     path = _path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    require(not path.parent.is_symlink(), "unsafe strategy directory")
-    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+") as lock:
+    if is_windows():
+        try:
+            anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
+            ensure_private_dir(path.parent, create=True, anchor=anchor)
+        except ValueError as exc:
+            raise ValueError("unsafe strategy directory") from exc
+        lock_ctx = open_checked_lock_file(
+            path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
+        )
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require(not is_symlink_or_reparse_point(path.parent), "unsafe strategy directory")
+        lock_ctx = open_checked_lock_file(
+            path.with_suffix(".lock"), write=True, anchor=None, private_dir=False, create_dir=False
+        )
+    with lock_ctx as lock:
         if wait is None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            acquire_file_lock(lock, exclusive=True, blocking=True)
         else:
             from communication.group_store import wait_flock
             wait_flock(lock, "strategy", timeout=wait)
@@ -270,12 +311,30 @@ def copy_scope_layer_if_absent(scope, src_key, dst_key):
         return False
     require(bool(KEY.fullmatch(src_key) and KEY.fullmatch(dst_key)), "invalid scope key")
     path = _path()
-    if not path.exists():
-        return False
-    require(not path.parent.is_symlink() and not path.is_symlink(), "unsafe strategy path")
-    fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    if is_windows():
+        if (is_symlink_or_reparse_point(Path.home()) or is_symlink_or_reparse_point(_anchor())
+                or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+            raise ValueError("unsafe strategy path")
+        if not path.exists():
+            return False
+        try:
+            anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
+            ensure_private_dir(path.parent, create=False, anchor=anchor)
+        except ValueError as exc:
+            raise ValueError("unsafe strategy path") from exc
+        lock_ctx = open_checked_lock_file(
+            path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
+        )
+    else:
+        if is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path):
+            raise ValueError("unsafe strategy path")
+        if not path.exists():
+            return False
+        lock_ctx = open_checked_lock_file(
+            path.with_suffix(".lock"), write=True, anchor=None, private_dir=False, create_dir=False
+        )
+    with lock_ctx as lock:
+        acquire_file_lock(lock, exclusive=True, blocking=True)
         raw = _read_raw()
         if raw is None:
             return False

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 
+from platform_compat import is_symlink_or_reparse_point, is_windows, normalize_executable_name
 from policy import BUILD, VERIFICATION
 
 TIER_ORDER = ("non-test", "focused", "task-full", "repo-wide")
@@ -141,7 +142,7 @@ _MAX_ENV_SPLIT_EXPANSIONS = 4
 
 def is_python_executable(prog_name):
     """Single SSOT Python interpreter filename predicate shared by test_gate and invocation_error (C5)."""
-    return bool(isinstance(prog_name, str) and _PYTHON_BIN_RE.match(os.path.basename(prog_name).lower()))
+    return bool(isinstance(prog_name, str) and _PYTHON_BIN_RE.match(normalize_executable_name(prog_name)))
 
 
 def expand_env_split_string(token, next_token=None):
@@ -237,7 +238,7 @@ def peel_command_wrappers(tokens, *, cur_cwd=None, peel_xcrun_exec_flags=False, 
             env_overrides[k] = v
             idx += 1
             continue
-        base = os.path.basename(tok).lower() if tok else ""
+        base = normalize_executable_name(tok) if tok else ""
         if base == "env":
             env_start = idx
             idx += 1
@@ -444,13 +445,19 @@ def detect_runner(exec_argv=None, command=None):
                 break
             cleaned = nxt.strip()
         try:
-            tokens = shlex.split(cleaned)
+            if re.search(r"[A-Za-z]:\\", cleaned):
+                tokens = [
+                    t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
+                    for t in shlex.split(cleaned, posix=False)
+                ]
+            else:
+                tokens = shlex.split(cleaned)
         except ValueError:
             tokens = cleaned.split()
     _cwd, _env, rem, aborted = peel_command_wrappers(tokens, peel_xcrun_exec_flags=True, expand_env_split=True)
     if aborted or not rem or not rem[0]:
         return "wrapper"
-    prog = os.path.basename(rem[0]).lower()
+    prog = normalize_executable_name(rem[0])
     rest = rem[1:]
     if prog in ("pytest", "py.test"):
         return "pytest"
@@ -471,7 +478,7 @@ def detect_runner(exec_argv=None, command=None):
     if prog in ("npx", "bunx") and rest:
         sub_tokens = peel_npx_flags(rest)
         if sub_tokens:
-            sub = os.path.basename(sub_tokens[0]).lower()
+            sub = normalize_executable_name(sub_tokens[0])
             if sub in ("jest", "vitest"):
                 return sub
         return "wrapper"
@@ -652,7 +659,7 @@ def verify_legacy_evidence_file(
 ):
     """Verify explicit runner-scoped pre-execution proof file for --reclassify-legacy (I-26, C11)."""
     p = Path(evidence_path)
-    if not p.exists() or p.is_symlink() or not p.is_file():
+    if not p.exists() or is_symlink_or_reparse_point(p) or not p.is_file():
         raise ValueError("LEGACY_EVIDENCE_INVALID: --evidence-file must be an existing regular non-symlink file")
     raw_bytes = p.read_bytes()
     if not raw_bytes.strip():
@@ -849,6 +856,9 @@ class _Launch:
         self._is_reaped = True
         return self.proc.wait()
 
+    def cleanup_after_exit(self):
+        """No-op on POSIX; Windows overrides this to terminate remaining job processes before pipe joins."""
+
     def discard(self):
         """End a launcher that got no orders."""
         self.close()
@@ -859,7 +869,9 @@ class _Launch:
 
 def _forwarded_signals():
     """A hangup of the terminal does not reach the session of the command by itself. Under nohup it must not."""
-    hangup = (signal.SIGHUP,) if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN else ()
+    hangup = ()
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        hangup = (signal.SIGHUP,)
     return (signal.SIGTERM, signal.SIGINT, *hangup)
 
 
@@ -876,11 +888,19 @@ def run_managed_with_tee(exec_argv, *, cwd, env, on_started=None, start_new_sess
     out, err = streams or (getattr(sys.stdout, "buffer", sys.stdout), sys.stderr)
     started = time.monotonic()
     runner = runner or detect_runner(exec_argv=exec_argv)
-    orders = _orders(exec_argv, env)
-    try:
-        launch = _Launch(cwd, start_new_session)
-    except OSError as exc:
-        return _spawn_failure(exc, started, runner, err)
+    if is_windows():
+        from platform_compat import _win32_launch
+        orders = None
+        try:
+            launch = _win32_launch.WindowsLaunch(exec_argv, cwd=cwd, env=env, start_new_session=start_new_session)
+        except OSError as exc:
+            return _spawn_failure(exc, started, runner, err)
+    else:
+        orders = _orders(exec_argv, env)
+        try:
+            launch = _Launch(cwd, start_new_session)
+        except OSError as exc:
+            return _spawn_failure(exc, started, runner, err)
     previous = {signum: signal.signal(signum, launch.forward) for signum in _forwarded_signals()}
 
     def restore_signals():
@@ -974,6 +994,7 @@ def _tee(launch, started, runner, on_running, restore_signals, streams, watch=No
     else:
         exec_rc = launch.wait()
     restore_signals()
+    launch.cleanup_after_exit()
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
 

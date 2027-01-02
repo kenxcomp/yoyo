@@ -1,15 +1,23 @@
 """Low-level Project Group filesystem store, lock ordering, and read-only scanning (I-1, I-4, I-14)."""
 import calendar
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 
+from platform_compat import (
+    LockBusyError,
+    acquire_file_lock,
+    atomic_write_bytes,
+    ensure_private_dir as _compat_ensure_private_dir,
+    is_symlink_or_reparse_point,
+    open_checked_lock_file,
+    publish_immutable_bytes,
+    read_private_bytes,
+)
 from .contracts import decode, digest, encode, require
 from .state import common
 
@@ -75,25 +83,23 @@ def lock_rank_guard(kind):
 def state_lock(git_dir, seconds=None):
     """The lock of t3-workflow-state.sh. Every write of the state ends before it or waits for its end."""
     with lock_rank_guard("workflow_state"):
-        fd = os.open(Path(git_dir) / "t3-workflow-state.lock",
-                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "r+") as handle:
+        with open_checked_lock_file(
+            Path(git_dir) / "t3-workflow-state.lock", write=True, anchor=None, private_dir=False, create_dir=False
+        ) as handle:
             wait_flock(handle, "workflow_state", timeout=STATE_LOCK_SECONDS if seconds is None else seconds)
             yield
 
 
 def wait_flock(handle, kind, *, write=True, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fcntl.flock(handle, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                busy = ValueError(f"{kind} lock busy, reconcile after active operation")
-                busy.is_lock_busy = True
-                raise busy from None
-            time.sleep(0.05)
+    try:
+        acquire_file_lock(
+            handle, exclusive=write, blocking=True, timeout=timeout, poll_interval=0.05,
+            monotonic=time.monotonic, sleep=time.sleep,
+        )
+    except LockBusyError:
+        busy = ValueError(f"{kind} lock busy, reconcile after active operation")
+        busy.is_lock_busy = True
+        raise busy from None
 
 
 def now_iso():
@@ -212,77 +218,49 @@ def autonomous_group_paths(repo, group_id, target_ref):
     return gdir / f"{group_id}-{dig8}.json", gdir / f"{group_id}-{dig8}.lock"
 
 
-def ensure_private_dir(path, *, create=False):
-    if create:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    require(not path.is_symlink() and path.is_dir(), f"missing or unsafe directory: {path.name}")
-    st = path.stat()
-    require(st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0,
-            f"unsafe directory permissions: {path.name}")
-    return path
+def ensure_private_dir(path, *, create=False, anchor=None):
+    return _compat_ensure_private_dir(path, create=create, anchor=anchor)
 
 
-def read_private_json(path):
-    require(not path.is_symlink() and path.is_file(), f"missing or unsafe file: {path.name}")
-    st = path.stat()
-    require(st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0,
-            f"unsafe file permissions: {path.name}")
-    return decode(path.read_bytes())
+def read_private_json(path, *, anchor=None):
+    return decode(read_private_bytes(path, anchor=anchor))
 
 
-def atomic_write_json(path, data):
-    ensure_private_dir(path.parent, create=True)
-    require(not path.is_symlink(), f"unsafe symlink target: {path.name}")
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            os.chmod(tmp_path, 0o600)
-            tmp.write(encode(data).encode("utf-8"))
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(tmp_path, path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+def atomic_write_json(path, data, *, anchor=None):
+    p = Path(path)
+    ensure_private_dir(p.parent, create=True, anchor=anchor)
+    require(not is_symlink_or_reparse_point(p), f"unsafe symlink target: {p.name}")
+    atomic_write_bytes(p, encode(data).encode("utf-8"), mode=0o600, private=True, anchor=anchor, replace_fn=os.replace)
 
 
-def publish_immutable_json(path, data):
+def publish_immutable_json(path, data, *, anchor=None):
     """Create-only publication via fsync + hard link (I-4)."""
-    ensure_private_dir(path.parent, create=True)
-    require(not path.is_symlink(), f"unsafe symlink target: {path.name}")
+    p = Path(path)
+    ensure_private_dir(p.parent, create=True, anchor=anchor)
+    require(not is_symlink_or_reparse_point(p), f"unsafe symlink target: {p.name}")
     encoded = encode(data).encode("utf-8")
     expected_digest = digest(data)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            os.chmod(tmp_path, 0o600)
-            tmp.write(encoded)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            try:
-                os.link(tmp_path, path)
-            except FileExistsError:
-                existing = read_private_json(path)
-                require(digest(existing) == expected_digest, "immutable command payload conflict")
-        finally:
-            tmp_path.unlink(missing_ok=True)
+    if not publish_immutable_bytes(p, encoded, anchor=anchor):
+        existing = read_private_json(p, anchor=anchor)
+        require(digest(existing) == expected_digest, "immutable command payload conflict")
     return expected_digest
 
 
 @contextmanager
-def file_lock(lock_path, kind, *, write=True, timeout=5.0):
+def file_lock(lock_path, kind, *, write=True, timeout=5.0, anchor=None):
     with lock_rank_guard(kind):
-        ensure_private_dir(lock_path.parent, create=write)
-        flags = (os.O_CREAT | os.O_RDWR) if write else os.O_RDONLY
-        fd = os.open(lock_path, flags | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "r+" if write else "r") as handle:
+        with open_checked_lock_file(
+            lock_path, write=write, anchor=anchor, private_dir=True, create_dir=write
+        ) as handle:
             wait_flock(handle, kind, write=write, timeout=timeout)
             yield handle
 
 
 @contextmanager
 def repo_groups_lock(repo, *, write=True):
-    root = ensure_private_dir(groups_root(repo), create=write)
-    with file_lock(root / "groups.lock", "repo_groups", write=write):
+    anchor = common(repo)
+    root = ensure_private_dir(groups_root(repo), create=write, anchor=anchor)
+    with file_lock(root / "groups.lock", "repo_groups", write=write, anchor=anchor):
         yield root
 
 
@@ -310,20 +288,21 @@ def validate_group_record(data, expected_path=None):
 
 def scan_groups(repo, *, strict=True):
     """Strictly read-only scan of single-authoritative groups/*.json (I-14)."""
+    anchor = common(repo)
     root = groups_root(repo)
-    if not root.exists():
+    if not is_symlink_or_reparse_point(root) and not root.exists():
         return []
-    ensure_private_dir(root, create=False)
+    ensure_private_dir(root, create=False, anchor=anchor)
     gdir = groups_dir(repo)
-    if not gdir.exists():
+    if not is_symlink_or_reparse_point(gdir) and not gdir.exists():
         return []
-    ensure_private_dir(gdir, create=False)
+    ensure_private_dir(gdir, create=False, anchor=anchor)
     results = []
     for entry in sorted(gdir.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith(".json"):
             continue
         try:
-            data = validate_group_record(read_private_json(entry), expected_path=entry)
+            data = validate_group_record(read_private_json(entry, anchor=anchor), expected_path=entry)
             results.append(data)
         except Exception as exc:
             if strict:
@@ -397,14 +376,15 @@ def refuse_hub(threads):
 @contextmanager
 def group_transaction(repo, target_ref, *, stream=None, write=True):
     norm = normalize_target_ref(target_ref)
-    gdir = ensure_private_dir(groups_dir(repo), create=write)
+    anchor = common(repo)
+    gdir = ensure_private_dir(groups_dir(repo), create=write, anchor=anchor)
     key = group_slot_key(norm, stream)
     path = gdir / (key + ".json")
     lock_path = gdir / (key + ".lock")
-    with file_lock(lock_path, "group", write=write):
+    with file_lock(lock_path, "group", write=write, anchor=anchor):
         record = {}
-        if path.exists():
-            record = validate_group_record(read_private_json(path), expected_path=path)
+        if is_symlink_or_reparse_point(path) or path.exists():
+            record = validate_group_record(read_private_json(path, anchor=anchor), expected_path=path)
         before = digest(record) if record else None
         roles = group_role_threads(record) if write else None
         yield record
@@ -414,7 +394,7 @@ def group_transaction(repo, target_ref, *, stream=None, write=True):
         if before != digest(record):
             refuse_hub(group_role_threads(record) - roles)
             record["updatedAt"] = now_iso()
-            atomic_write_json(path, record)
+            atomic_write_json(path, record, anchor=anchor)
 
 
 from .group_outbox import (  # noqa: F401
@@ -441,10 +421,11 @@ def command_file_path(repo, group_id, command_id):
 
 
 def load_frozen_command(repo, group_id, command_id):
+    anchor = common(repo)
     path = command_file_path(repo, group_id, command_id)
-    if not path.exists():
+    if not is_symlink_or_reparse_point(path) and not path.exists():
         return None
-    return read_private_json(path)
+    return read_private_json(path, anchor=anchor)
 
 
 OPEN_COMMAND_STATUSES = ("queued", "claimed", "permit_committed", "held", "dispatched", "reconcile_required")

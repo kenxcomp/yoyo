@@ -1,7 +1,21 @@
 """Cross-platform process identity helpers, 8-row Windows observe() total function, PF-1 resolver, and bounded execution."""
 from collections import namedtuple
+import errno
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import threading
+
+from .platform_info import is_windows
 
 WIN32_PROC = "win32-proc:"
+
+_GROUP_ID_RE = re.compile(r"^win32-proc:([0-9]+):s([0-9]+):job:([0-9a-fA-F]{8,64})$")
+_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+_BATCH_EXTENSIONS = (".cmd", ".bat")
+_DEFAULT_PATHEXT = (".COM", ".EXE", ".BAT", ".CMD")
 
 # Pure input struct for the 8-row deterministic Windows observe() table (I-104).
 # `job_lookup`: "open" | "not_found" | "access_denied" | "invalid"
@@ -21,17 +35,31 @@ WindowsObserveFacts = namedtuple(
 
 def format_win32_proc_identity(filetime):
     """Format a Windows process start identity (`win32-proc:<filetime>`)."""
-    return ""
+    return f"{WIN32_PROC}{int(filetime)}"
 
 
 def format_win32_group_identity(filetime, session_id, job_hex):
     """Format a Windows job-backed group identity (`win32-proc:<filetime>:s<session_id>:job:<job_hex>`)."""
-    return ""
+    return f"{WIN32_PROC}{int(filetime)}:s{int(session_id)}:job:{str(job_hex).lower()}"
 
 
 def parse_win32_group_identity(group_start):
     """Parse `win32-proc:<filetime>:s<session_id>:job:<job_hex>` -> dict or None if malformed."""
-    return None
+    if not isinstance(group_start, str):
+        return None
+    m = _GROUP_ID_RE.fullmatch(group_start.strip())
+    if not m:
+        return None
+    filetime = int(m.group(1))
+    session_id = int(m.group(2))
+    job_hex = m.group(3).lower()
+    return {
+        "filetime": filetime,
+        "session_id": session_id,
+        "job_hex": job_hex,
+        "job_name": f"Local\\yoyo-run-{job_hex}",
+        "leader_identity": f"{WIN32_PROC}{filetime}",
+    }
 
 
 def evaluate_windows_observation(facts):
@@ -40,7 +68,122 @@ def evaluate_windows_observation(facts):
     Returns `(status, reused, group_ended, is_pending, reason)` where `status` is one of
     `"owned-live" | "proven-gone" | "unknown"`.
     """
-    return ("unknown", False, False, False, "platform_compat contract stub")
+    runner = facts.runner_state
+    leader = facts.leader_state
+
+    # Priority 1: Pre-attachment claim + runner gone/reused
+    if facts.is_pre_attachment and runner in ("gone", "reused"):
+        return ("proven-gone", runner == "reused", True, False, "no recorded process is alive")
+
+    # Priority 2: Pre-attachment claim + runner living/unknown
+    if facts.is_pre_attachment:
+        return ("unknown", False, True, True, "the runner is alive and its command has not attached yet")
+
+    # Priorities 3, 4, 5: Open job with verified owner and caller/ancestors excluded
+    if facts.job_lookup == "open" and facts.job_owner_ok and not facts.caller_overlap:
+        if facts.job_non_empty:
+            # Priority 3
+            return ("owned-live", False, False, False, "the Windows job object is verified and active")
+        if runner in ("gone", "reused"):
+            # Priority 4
+            return (
+                "proven-gone",
+                runner == "reused",
+                True,
+                False,
+                "the Windows job object is empty and the runner has ended",
+            )
+        # Priority 5
+        return ("unknown", False, True, True, "the runner is alive and its Windows job object is empty")
+
+    # Priorities 6, 7: Same-session ERROR_FILE_NOT_FOUND
+    if facts.same_session and facts.job_lookup == "not_found":
+        reused = "reused" in (runner, leader)
+        if runner in ("gone", "reused") and leader in ("gone", "reused"):
+            # Priority 6
+            return ("proven-gone", reused, True, False, "no recorded process is alive")
+        # Priority 7
+        return (
+            "unknown",
+            reused,
+            leader in ("gone", "reused"),
+            True,
+            "the Windows job object is gone while runner or leader teardown is pending",
+        )
+
+    # Priority 8: Total fail-closed default
+    if facts.job_lookup == "access_denied":
+        reason = "access denied opening the Windows job object"
+    elif facts.job_lookup == "open" and not facts.job_owner_ok:
+        reason = "the Windows job object owner could not be verified"
+    elif facts.job_lookup == "open" and facts.caller_overlap:
+        reason = "the Windows job object overlaps this process or its ancestors"
+    elif not facts.same_session and facts.job_lookup == "not_found":
+        reason = "the Windows job object belongs to another Windows session and cannot be verified"
+    else:
+        reason = "the Windows run identity or job object could not be verified"
+    return ("unknown", False, False, False, reason)
+
+
+def _env_ci(env, key):
+    if not env:
+        return None
+    target = key.lower()
+    for k, v in env.items():
+        if isinstance(k, str) and k.lower() == target:
+            return v
+    return None
+
+
+def _parse_pathext(env):
+    raw = _env_ci(env, "PATHEXT")
+    if not raw:
+        return _DEFAULT_PATHEXT
+    exts = []
+    for item in str(raw).split(";"):
+        e = item.strip()
+        if not e:
+            continue
+        if not e.startswith("."):
+            e = "." + e
+        exts.append(e)
+    return tuple(exts) if exts else _DEFAULT_PATHEXT
+
+
+def _reject_batch_target(target):
+    if str(target).lower().endswith(_BATCH_EXTENSIONS):
+        raise OSError(
+            errno.EINVAL,
+            f"PF-1: direct Windows batch targets (.cmd/.bat) are not supported for managed runs ({target}); "
+            "invoke a native executable directly (for example: python.exe -m pytest)",
+        )
+
+
+def _is_explicit_path(prog):
+    return "/" in prog or "\\" in prog or (len(prog) >= 2 and prog[1] == ":" and prog[0].isalpha())
+
+
+def _is_absolute_windows_or_posix(path_str):
+    if not path_str:
+        return False
+    if path_str.startswith(("/", "\\")):
+        return True
+    return len(path_str) >= 3 and path_str[1] == ":" and path_str[2] in ("/", "\\")
+
+
+def _split_path_entries(path_str):
+    if not path_str:
+        return []
+    sep = ";" if (";" in path_str or is_windows() or _DRIVE_PATH_RE.search(path_str)) else os.pathsep
+    return [entry.strip().strip('"') for entry in path_str.split(sep)]
+
+
+def _check_candidate_file(candidate_str):
+    if os.path.isdir(candidate_str):
+        return "dir"
+    if os.path.isfile(candidate_str):
+        return "file"
+    return "missing"
 
 
 def resolve_windows_executable(exec_argv, *, cwd, env):
@@ -51,19 +194,190 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
     Raises `FileNotFoundError` (`exec-not-found`), `PermissionError` (`exec-permission`), or
     `OSError` (`exec-os-error`, including `.cmd`/`.bat` rejection directing to a native executable).
     """
-    raise NotImplementedError("platform_compat contract stub")
+    if not exec_argv or not exec_argv[0]:
+        raise FileNotFoundError(errno.ENOENT, "empty executable", "")
+    prog = str(exec_argv[0])
+    _reject_batch_target(prog)
+    pathext = _parse_pathext(env)
+    cwd_path = Path(cwd) if cwd is not None else Path.cwd()
+
+    if _is_explicit_path(prog):
+        cand = prog if _is_absolute_windows_or_posix(prog) else str(cwd_path / prog)
+        _, ext = os.path.splitext(prog)
+        if ext:
+            _reject_batch_target(cand)
+            kind = _check_candidate_file(cand)
+            if kind == "file":
+                return cand
+            if kind == "dir":
+                raise PermissionError(errno.EACCES, "executable target is a directory", cand)
+            raise FileNotFoundError(errno.ENOENT, f"executable not found: {prog}", cand)
+        saw_dir = False
+        probes = [cand]
+        for e in pathext:
+            for suffix in dict.fromkeys((e.lower(), e)):
+                probes.append(cand + suffix)
+        for probe in probes:
+            kind = _check_candidate_file(probe)
+            if kind == "file":
+                _reject_batch_target(probe)
+                return probe
+            if kind == "dir":
+                saw_dir = True
+        if saw_dir:
+            raise PermissionError(errno.EACCES, "executable target is a directory", cand)
+        raise FileNotFoundError(errno.ENOENT, f"executable not found: {prog}", cand)
+
+    path_val = _env_ci(env, "PATH") or ""
+    _, ext = os.path.splitext(prog)
+    ext_lower = ext.lower()
+    pathext_lower = {e.lower() for e in pathext}
+    pathext_variants = []
+    for e in pathext:
+        for suffix in dict.fromkeys((e.lower(), e)):
+            if suffix not in pathext_variants:
+                pathext_variants.append(suffix)
+    if ext and ext_lower in pathext_lower:
+        names = (prog,)
+    elif ext:
+        names = (prog, *(prog + e for e in pathext_variants))
+    else:
+        names = (*(prog + e for e in pathext_variants), prog)
+
+    saw_dir = False
+    for entry in _split_path_entries(path_val):
+        # No implicit CWD search for empty PATH entries.
+        if not entry:
+            continue
+        base_dir = Path(entry) if _is_absolute_windows_or_posix(entry) else (cwd_path / entry)
+        for name in names:
+            probe = str(base_dir / name)
+            kind = _check_candidate_file(probe)
+            if kind == "file":
+                _reject_batch_target(probe)
+                return probe
+            if kind == "dir":
+                saw_dir = True
+
+    if saw_dir:
+        raise PermissionError(errno.EACCES, f"executable target is a directory: {prog}", prog)
+    raise FileNotFoundError(errno.ENOENT, f"executable not found on PATH: {prog}", prog)
 
 
 def build_windows_command_line(argv):
     """Quote Unicode argv for `CreateProcessW` according to Windows CRT command-line parsing rules."""
-    return ""
+    parts = []
+    for raw in argv:
+        arg = str(raw)
+        needs_quotes = (arg == "") or (" " in arg) or ("\t" in arg)
+        buf = []
+        bs = []
+        if needs_quotes:
+            buf.append('"')
+        for ch in arg:
+            if ch == "\\":
+                bs.append(ch)
+            elif ch == '"':
+                buf.append("\\" * (len(bs) * 2))
+                bs = []
+                buf.append('\\"')
+            else:
+                if bs:
+                    buf.extend(bs)
+                    bs = []
+                buf.append(ch)
+        if bs:
+            buf.extend(bs)
+        if needs_quotes:
+            if bs:
+                buf.extend(bs)
+            buf.append('"')
+        parts.append("".join(buf))
+    return " ".join(parts)
 
 
 def run_limited_command(args, *, cwd, env, seconds):
     """Run `args` in an isolated process group (POSIX) or Job Object (Windows) with UTF-8 decoding and hard teardown at `seconds`."""
-    raise NotImplementedError("platform_compat contract stub")
+    if not is_windows():
+        with subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as proc:
+            try:
+                out, err = proc.communicate(timeout=seconds)
+            except BaseException:
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                raise
+        return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+    from . import _win32_launch
+    launch = _win32_launch.WindowsLaunch(args, cwd=cwd, env=env, start_new_session=True)
+    out_buf, err_buf = bytearray(), bytearray()
+
+    def _drain(pipe, dest):
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                dest.extend(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(launch.proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(launch.proc.stderr, err_buf), daemon=True)
+    try:
+        t_out.start()
+        t_err.start()
+        launch.start()
+        ended = launch.has_ended(max(0.0, float(seconds)))
+        if not ended:
+            launch.cleanup_after_exit()
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            raise subprocess.TimeoutExpired(
+                args,
+                seconds,
+                output=out_buf.decode("utf-8", errors="replace"),
+                stderr=err_buf.decode("utf-8", errors="replace"),
+            )
+        rc = launch.wait()
+        launch.cleanup_after_exit()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return subprocess.CompletedProcess(
+            args,
+            rc,
+            out_buf.decode("utf-8", errors="replace"),
+            err_buf.decode("utf-8", errors="replace"),
+        )
+    except BaseException:
+        launch.cleanup_after_exit()
+        raise
+    finally:
+        launch.close()
 
 
 def windows_unverified_run_guidance(pid, pgid):
     """PowerShell `Get-Process` / `tasklist` diagnostic guidance for Windows `UNKNOWN` aborts."""
-    return ""
+    return (
+        f"Get-Process -Id {pid},{pgid} -ErrorAction SilentlyContinue "
+        f'(or: tasklist /FI "PID eq {pid}" /FI "PID eq {pgid}"). '
+        "Cross-session aborts cannot verify Job Objects across Windows sessions and must run from the originating Windows session"
+    )

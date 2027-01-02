@@ -9,10 +9,10 @@ checks this inside its CAS. Whoever finds the marker settles the timeout and nev
 from collections import namedtuple
 import os
 from pathlib import Path
-import signal
 import subprocess
 from uuid import uuid4
 
+from platform_compat import FORCE_SIGNAL, GRACEFUL_SIGNAL, signal_name
 from policy import process_identity
 from policy.process_identity import OWNED_LIVE, PROVEN_GONE
 
@@ -88,7 +88,8 @@ class Gate(Limit):
         self.waits_for = None
         try:
             found = subprocess.run(
-                ["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"], cwd=cwd, capture_output=True, text=True,
+                ["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"],
+                cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="strict",
                 timeout=max(self.remaining(), 0.01), env={k: v for k, v in os.environ.items() if k[:4] != "GIT_"})
         except subprocess.TimeoutExpired:
             raise Expired("the time limit ended") from None
@@ -273,12 +274,18 @@ def _clear(gate, run_id, name):
 def _signal(gate, run, signum, members, seconds, own_child, sent):
     """Send one verified signal and wait for the end of the group. Returns the last observation and known members."""
     gate.require_time()
-    seen = process_identity.signal_group(run, signum, members=members, system=gate.system, timeout=gate.remaining())
-    if seen.status == OWNED_LIVE:
-        sent.append(signum.name)
+    delivery = []
+    seen = process_identity.signal_group(
+        run, signum, members=members, system=gate.system, timeout=gate.remaining(), on_delivery=delivery.append)
+    state = delivery[-1] if delivery else ("delivered" if seen.status == OWNED_LIVE else "not_attempted")
+    if state == "delivered":
+        sent.append(signal_name(signum))
+    elif state == "unavailable":
+        return seen, seen.members or members
     elif own_child and not seen.group_ended:
-        own_child(signum)
-        sent.append(signum.name)
+        if own_child(signum) is False:
+            return seen, seen.members or members
+        sent.append(signal_name(signum))
     until = gate.system.monotonic() + seconds
     while not seen.group_ended and gate.system.monotonic() < until:
         members = seen.members or members
@@ -294,11 +301,11 @@ def end_group(gate, run, members, sent, *, own_child=None):
     Each signal needs a new proof of ownership. Only a run without a record can pass `own_child(signum)`. It signals the
     group of a direct child that is not reaped yet, whose ID therefore cannot belong to somebody else."""
     # Half of the time at most, so that a short limit still reaches the second signal.
-    seen, members = _signal(gate, run, signal.SIGTERM, members, min(TERM_SECONDS, max(gate.remaining(), 0) / 2),
+    seen, members = _signal(gate, run, GRACEFUL_SIGNAL, members, min(TERM_SECONDS, max(gate.remaining(), 0) / 2),
                             own_child, sent)
     gate.checkpoint("terminated")
     if not seen.group_ended:
-        seen, members = _signal(gate, run, signal.SIGKILL, members, min(KILL_SECONDS, max(gate.remaining(), 0)),
+        seen, members = _signal(gate, run, FORCE_SIGNAL, members, min(KILL_SECONDS, max(gate.remaining(), 0)),
                                 own_child, sent)
         gate.checkpoint("killed")
     return seen, members

@@ -3,8 +3,9 @@
 The result only describes a command. `policy/test_gate.py` decides what it costs and who may run it.
 """
 from collections import namedtuple
-import os
 import re
+
+from platform_compat import normalize_executable_name
 
 XCODE, HEAVY_PATTERN, RELEASE_PATTERN = "xcode", "heavy-pattern", "release-pattern"
 
@@ -103,7 +104,7 @@ def _recognize_xcodebuild(words):
 def recognize(raw_segment, words, policy):
     """Describe one command. `words` begin with its executable, without wrappers such as env, xcrun and timeout."""
     xcode = None
-    if words and os.path.basename(words[0]).lower() == "xcodebuild":
+    if words and normalize_executable_name(words[0]) == "xcodebuild":
         xcode = _recognize_xcodebuild(words[1:])
     texts = (raw_segment, " ".join(words))
     for reason, key in ((RELEASE_PATTERN, "releaseBuildPatterns"), (HEAVY_PATTERN, "heavyBuildPatterns")):
