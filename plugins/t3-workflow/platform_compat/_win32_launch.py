@@ -99,7 +99,6 @@ def _k32():
         ("SetHandleInformation", [hd, dw, dw], bl),
         ("CreateJobObjectW", [vp, wintypes.LPCWSTR], hd),
         ("SetInformationJobObject", [hd, dw, vp, dw], bl),
-        ("AssignProcessToJobObject", [hd, hd], bl),
         ("IsProcessInJob", [hd, hd, p_bl], bl),
         ("TerminateJobObject", [hd, wintypes.UINT], bl),
         ("InitializeProcThreadAttributeList", [vp, dw, dw, p_sz], bl),
@@ -159,28 +158,45 @@ def _close_handle_safe(k32, handle):
 
 
 def _init_attr_list(k32, handle_arr, job_arr):
-    """Build PROC_THREAD_ATTRIBUTE list with HANDLE_LIST (+ JOB_LIST when supported). Returns `(buf, used_job_list)`."""
-    for count, with_job in ((2, True), (1, False)):
-        attr_size = ctypes.c_size_t(0)
-        k32.InitializeProcThreadAttributeList(None, count, 0, ctypes.byref(attr_size))
-        buf = ctypes.create_string_buffer(attr_size.value)
-        if not k32.InitializeProcThreadAttributeList(buf, count, 0, ctypes.byref(attr_size)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        ok_h = k32.UpdateProcThreadAttribute(
-            buf, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handle_arr, ctypes.sizeof(handle_arr), None, None
-        )
-        if not ok_h:
-            err = ctypes.get_last_error()
-            k32.DeleteProcThreadAttributeList(buf)
-            raise ctypes.WinError(err)
-        if not with_job:
-            return buf, False
-        if k32.UpdateProcThreadAttribute(
-            buf, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, job_arr, ctypes.sizeof(job_arr), None, None
-        ):
-            return buf, True
+    """Build PROC_THREAD_ATTRIBUTE list requiring both HANDLE_LIST and JOB_LIST."""
+    attr_size = ctypes.c_size_t(0)
+    k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(attr_size))
+    buf = ctypes.create_string_buffer(attr_size.value)
+    if not k32.InitializeProcThreadAttributeList(buf, 2, 0, ctypes.byref(attr_size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not k32.UpdateProcThreadAttribute(
+        buf, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handle_arr, ctypes.sizeof(handle_arr), None, None
+    ):
+        err = ctypes.get_last_error()
         k32.DeleteProcThreadAttributeList(buf)
-    raise OSError("failed to initialize proc thread attribute list")
+        raise ctypes.WinError(err)
+    if not k32.UpdateProcThreadAttribute(
+        buf, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, job_arr, ctypes.sizeof(job_arr), None, None
+    ):
+        err = ctypes.get_last_error()
+        k32.DeleteProcThreadAttributeList(buf)
+        raise ctypes.WinError(err)
+    return buf
+
+
+def _adopt_pipe_reader(k32, handle):
+    """Transfer Win32 pipe read handle -> CRT fd -> unbuffered binary stream without handle/fd leaks."""
+    import msvcrt
+
+    raw_handle = handle
+    fd = None
+    try:
+        hval = raw_handle.value if hasattr(raw_handle, "value") else raw_handle
+        fd = msvcrt.open_osfhandle(hval, os.O_RDONLY | getattr(os, "O_NOINHERIT", 0))
+        raw_handle = None
+        stream = os.fdopen(fd, "rb", buffering=0)
+        fd = None
+        return stream
+    finally:
+        if raw_handle is not None:
+            _close_handle_safe(k32, raw_handle)
+        if fd is not None:
+            os.close(fd)
 
 
 class WindowsLaunch:
@@ -191,7 +207,6 @@ class WindowsLaunch:
     """
 
     def __init__(self, exec_argv, *, cwd, env, start_new_session=True):
-        import msvcrt
         from . import _win32_process, _win32_security
 
         k32 = _k32()
@@ -235,7 +250,7 @@ class WindowsLaunch:
             ))
             handle_arr = (wintypes.HANDLE * len(dedup_handles))(*dedup_handles)
             job_arr = (wintypes.HANDLE * 1)(h_job)
-            attr_buf, used_job_list = _init_attr_list(k32, handle_arr, job_arr)
+            attr_buf = _init_attr_list(k32, handle_arr, job_arr)
 
             si = _STARTUPINFOEXW()
             si.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
@@ -254,19 +269,16 @@ class WindowsLaunch:
 
             self._hProcess, self._hThread, self._pid = pi.hProcess, pi.hThread, int(pi.dwProcessId)
             in_job = wintypes.BOOL(False)
-            if not k32.IsProcessInJob(self._hProcess, h_job, ctypes.byref(in_job)) or not in_job.value:
-                if used_job_list or not k32.AssignProcessToJobObject(h_job, self._hProcess):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                if not k32.IsProcessInJob(self._hProcess, h_job, ctypes.byref(in_job)) or not in_job.value:
-                    raise OSError("failed to verify child containment in Windows Job Object")
+            if not k32.IsProcessInJob(self._hProcess, h_job, ctypes.byref(in_job)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not in_job.value:
+                raise OSError("failed to verify child containment in Windows Job Object")
 
-            out_fd = msvcrt.open_osfhandle(out_r.value, os.O_RDONLY | os.O_NOINHERIT)
-            out_r = None
-            err_fd = msvcrt.open_osfhandle(err_r.value, os.O_RDONLY | os.O_NOINHERIT)
-            err_r = None
             self.proc.pid = self._pid
-            self.proc.stdout = os.fdopen(out_fd, "rb", buffering=0)
-            self.proc.stderr = os.fdopen(err_fd, "rb", buffering=0)
+            out_h, out_r = out_r, None
+            self.proc.stdout = _adopt_pipe_reader(k32, out_h)
+            err_h, err_r = err_r, None
+            self.proc.stderr = _adopt_pipe_reader(k32, err_h)
 
             self._leader_identity = _win32_process.win32_process_start_identity(self._pid)
             session_id = _win32_process.win32_own_session_id()

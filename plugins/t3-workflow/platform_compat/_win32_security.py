@@ -30,7 +30,7 @@ FILE_READ_ATTRIBUTES, FILE_ALL_ACCESS = 0x00000080, 0x001F01FF
 CREATE_NEW, OPEN_EXISTING, OPEN_ALWAYS = 1, 3, 4
 FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT = 0x02000000, 0x00200000
 
-ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_ALREADY_EXISTS = 2, 3, 183
+ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS = 2, 3, 80, 183
 TOKEN_QUERY, TOKEN_USER_CLASS, SE_FILE_OBJECT = 0x0008, 1, 1
 OWNER_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION = 0x00000001, 0x00000004
 SE_DACL_PRESENT, SE_DACL_PROTECTED = 0x0004, 0x1000
@@ -256,7 +256,7 @@ def _open_pinned_dir(path, *, allow_missing=False):
     k32, _ = _dlls()
     handle = k32.CreateFileW(
         os.fspath(path), READ_CONTROL | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
     )
     if handle == INVALID_HANDLE_VALUE:
@@ -276,16 +276,26 @@ def _open_pinned_dir(path, *, allow_missing=False):
     return handle
 
 
-def _resolve_walk_bounds(target, anchor):
+def _resolve_walk_bounds(target, anchor, *, create=False):
     p = Path(target)
-    return (Path(anchor), _relative_parts_under_anchor(p, anchor)) if anchor is not None else (p.parent, (p.name,))
+    if anchor is not None:
+        return Path(anchor), _relative_parts_under_anchor(p, anchor)
+    if not create:
+        return p.parent, (p.name,)
+    if p.parent == p:
+        return p, ()
+    base, rel = p.parent, [p.name]
+    while not base.exists() and base.parent != base:
+        rel.append(base.name)
+        base = base.parent
+    return base, tuple(reversed(rel))
 
 
 @contextmanager
 def _pin_directory_chain(dir_path, *, anchor=None, create=False, require_leaf_private=False, allow_missing=False):
     """Pin anchor and every intermediate directory handle open, rejecting reparse points on every component."""
     k32, _ = _dlls()
-    base, rel = _resolve_walk_bounds(dir_path, anchor)
+    base, rel = _resolve_walk_bounds(dir_path, anchor, create=create)
     handles = []
     try:
         root_h = _open_pinned_dir(base, allow_missing=allow_missing)
@@ -294,7 +304,7 @@ def _pin_directory_chain(dir_path, *, anchor=None, create=False, require_leaf_pr
             return
         handles.append(root_h)
         cur = base
-        for idx, part in enumerate(rel):
+        for part in rel:
             cur = cur / part
             if create and not cur.exists():
                 if win32_is_reparse_point(cur):
@@ -307,14 +317,21 @@ def _pin_directory_chain(dir_path, *, anchor=None, create=False, require_leaf_pr
                 yield None
                 return
             handles.append(h)
-            if require_leaf_private and idx == len(rel) - 1:
-                ok, reason = evaluate_win32_security(inspect_handle_security(h), require_strict_private=True)
-                if not ok:
-                    raise ValueError(f"unsafe directory permissions: {cur.name} ({reason})")
+        if require_leaf_private:
+            ok, reason = evaluate_win32_security(inspect_handle_security(handles[-1]), require_strict_private=True)
+            if not ok:
+                raise ValueError(f"unsafe directory permissions: {Path(dir_path).name} ({reason})")
         yield handles[-1]
     finally:
         for h in reversed(handles):
             k32.CloseHandle(h)
+
+
+@contextmanager
+def win32_pin_directory(dir_path, *, anchor=None, require_leaf_private=False):
+    """Pin `dir_path` (and its anchor chain) open without delete sharing across atomic updates."""
+    with _pin_directory_chain(dir_path, anchor=anchor, create=False, require_leaf_private=require_leaf_private) as handle:
+        yield handle
 
 
 def win32_ensure_private_dir(path, *, create=False, anchor=None):
@@ -449,7 +466,7 @@ def win32_open_checked_lock_file(path, *, write=True, anchor=None, private_dir=T
         except BaseException:
             k32.CloseHandle(handle)
             raise
-        osf_flags = os.O_NOINHERIT | (os.O_RDWR if write else os.O_RDONLY)
+        osf_flags = getattr(os, "O_NOINHERIT", 0) | (os.O_RDWR if write else os.O_RDONLY)
         with _handle_to_file_obj(handle, osf_flags=osf_flags, mode="r+" if write else "r") as fobj:
             yield fobj
 
@@ -467,8 +484,9 @@ def win32_create_private_temp_file(directory, *, anchor=None, prefix=".tmp-"):
                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, None,
                 )
                 if handle == INVALID_HANDLE_VALUE:
-                    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+                    err = ctypes.get_last_error()
+                    if err in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
                         continue
-                    raise ctypes.WinError(ctypes.get_last_error())
-                return cand, _handle_to_file_obj(handle, osf_flags=os.O_RDWR | os.O_NOINHERIT, mode="wb")
+                    raise ctypes.WinError(err)
+                return cand, _handle_to_file_obj(handle, osf_flags=os.O_RDWR | getattr(os, "O_NOINHERIT", 0), mode="wb")
     raise OSError("failed to allocate unique private temp file")

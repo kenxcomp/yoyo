@@ -241,7 +241,7 @@ def verify_ordinary_parent(path):
             raise ValueError(f"unsafe parent directory: {parent}")
         return parent
     parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if is_symlink_or_reparse_point(parent) or not parent.is_dir():
+    if not parent.is_dir():
         raise ValueError(f"unsafe parent directory: {parent}")
     return parent
 
@@ -334,7 +334,12 @@ def read_checked_bytes(
     elif is_symlink_or_reparse_point(p):
         raise ValueError(f"missing or unsafe file: {p.name}")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(p, flags)
     except FileNotFoundError:

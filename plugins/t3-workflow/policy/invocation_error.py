@@ -138,6 +138,97 @@ _LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*"
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _UNSAFE_ENV_SPLIT_RE = re.compile(r"[#\\$;|&\n\r`]")
 _MAX_ENV_SPLIT_EXPANSIONS = 4
+_WIN_PATH_SEG = r"[A-Za-z0-9._@%+-]+"
+# Native Windows path patterns preserved verbatim outside quotes (drive, UNC, ./.. relative,
+# 3+ segment relative, or 2-segment relative with file extension) without disturbing POSIX escapes.
+_WIN_PATH_BODY = (
+    rf"(?:[A-Za-z]:\\(?:{_WIN_PATH_SEG}\\)*{_WIN_PATH_SEG}?"
+    rf"|\\\\{_WIN_PATH_SEG}\\{_WIN_PATH_SEG}(?:\\{_WIN_PATH_SEG})*\\?"
+    rf"|\.\.?\\(?:{_WIN_PATH_SEG}\\)*{_WIN_PATH_SEG}?"
+    rf"|{_WIN_PATH_SEG}\\{_WIN_PATH_SEG}(?:\\{_WIN_PATH_SEG})+"
+    rf"|{_WIN_PATH_SEG}\\[A-Za-z0-9._@%+-]*\.[A-Za-z0-9_+-]+)"
+)
+_WIN_PATH_TOKEN_RE = re.compile(
+    rf"(?:(?:--?[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_]*)=)?{_WIN_PATH_BODY}(?=$|[ \t\r\n;|&<>():])"
+)
+_WIN_UNC_DQ_RE = re.compile(rf"\\\\{_WIN_PATH_SEG}\\{_WIN_PATH_SEG}")
+
+
+def split_shell_tokens(segment):
+    """POSIX-compatible shell word splitter that preserves native Windows path backslashes."""
+    if not segment:
+        return []
+    if "\\" not in segment:
+        try:
+            return shlex.split(segment, posix=True)
+        except ValueError:
+            return segment.split()
+    tokens, buf, has_tok = [], [], False
+    i, n = 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch in " \t\r\n":
+            if has_tok:
+                tokens.append("".join(buf))
+                buf, has_tok = [], False
+            i += 1
+            continue
+        if not has_tok:
+            win_m = _WIN_PATH_TOKEN_RE.match(segment, i)
+            if win_m:
+                buf.append(win_m.group(0))
+                has_tok = True
+                i = win_m.end()
+                continue
+        if ch == "'":
+            end = segment.find("'", i + 1)
+            if end == -1:
+                return segment.split()
+            buf.append(segment[i + 1 : end])
+            has_tok = True
+            i = end + 1
+            continue
+        if ch == '"':
+            i += 1
+            start_q = i
+            is_unc = bool(_WIN_UNC_DQ_RE.match(segment, start_q))
+            has_tok = True
+            while i < n and segment[i] != '"':
+                if segment[i] == "\\" and i + 1 < n:
+                    nxt = segment[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        continue
+                    if is_unc and i == start_q and nxt == "\\":
+                        buf.append("\\\\")
+                        i += 2
+                        continue
+                    if nxt in ('"', "\\", "$", "`"):
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                buf.append(segment[i])
+                i += 1
+            if i >= n:
+                return segment.split()
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return segment.split()
+            if segment[i + 1] == "\n":
+                i += 2
+                continue
+            buf.append(segment[i + 1])
+            has_tok = True
+            i += 2
+            continue
+        buf.append(ch)
+        has_tok = True
+        i += 1
+    if has_tok:
+        tokens.append("".join(buf))
+    return tokens
 
 
 def is_python_executable(prog_name):
@@ -444,16 +535,7 @@ def detect_runner(exec_argv=None, command=None):
             if nxt == cleaned:
                 break
             cleaned = nxt.strip()
-        try:
-            if re.search(r"[A-Za-z]:\\", cleaned):
-                tokens = [
-                    t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t
-                    for t in shlex.split(cleaned, posix=False)
-                ]
-            else:
-                tokens = shlex.split(cleaned)
-        except ValueError:
-            tokens = cleaned.split()
+        tokens = split_shell_tokens(cleaned)
     _cwd, _env, rem, aborted = peel_command_wrappers(tokens, peel_xcrun_exec_flags=True, expand_env_split=True)
     if aborted or not rem or not rem[0]:
         return "wrapper"

@@ -1,4 +1,5 @@
 """Cross-platform file locking (`flock`/`LockFileEx`), closed-handle atomic replace, and immutable publication."""
+from contextlib import nullcontext
 import ctypes
 import errno
 import os
@@ -8,7 +9,7 @@ import tempfile
 import time
 
 from .platform_info import is_windows
-from .security import ensure_private_dir, is_symlink_or_reparse_point
+from .security import is_symlink_or_reparse_point
 
 _WIN_TRANSIENT_REPLACE_ERRORS = frozenset({5, 32})
 _WIN_UNSUPPORTED_LINK_ERRNOS = frozenset({errno.EPERM, errno.EXDEV, getattr(errno, "EOPNOTSUPP", -1), getattr(errno, "ENOTSUP", -1)})
@@ -88,6 +89,7 @@ def _atomic_replace_with_retry(
     dst,
     *,
     verify_dir=None,
+    pin_dir=None,
     timeout=1.0,
     monotonic=None,
     sleep=None,
@@ -105,22 +107,23 @@ def _atomic_replace_with_retry(
     dst_path = Path(dst)
 
     while True:
-        if verify_dir is not None:
-            verify_dir()
-        if is_symlink_or_reparse_point(dst_path):
-            raise ValueError(f"unsafe replace target: {dst_path.name}")
-        try:
-            _replace(src, dst)
-            return
-        except OSError as exc:
-            if not _is_transient_windows_replace_error(exc):
-                raise
-            remaining = deadline - _monotonic()
-            if remaining <= 0:
-                raise
-            wait = min(delay * max(0.1, float(_jitter())), remaining)
-            _sleep(wait)
-            delay = min(delay * 2.0, 0.2)
+        with (pin_dir() if pin_dir is not None else nullcontext()):
+            if verify_dir is not None:
+                verify_dir()
+            if is_symlink_or_reparse_point(dst_path):
+                raise ValueError(f"unsafe replace target: {dst_path.name}")
+            try:
+                _replace(src, dst)
+                return
+            except OSError as exc:
+                if not _is_transient_windows_replace_error(exc):
+                    raise
+                remaining = deadline - _monotonic()
+                if remaining <= 0:
+                    raise
+                wait = min(delay * max(0.1, float(_jitter())), remaining)
+        _sleep(wait)
+        delay = min(delay * 2.0, 0.2)
 
 
 def atomic_replace(
@@ -129,6 +132,7 @@ def atomic_replace(
     *,
     anchor=None,
     verify_dir=None,
+    private=None,
     timeout=1.0,
     monotonic=None,
     sleep=None,
@@ -136,21 +140,27 @@ def atomic_replace(
 ):
     """Atomically replace `dst` with `src` (closed before calling).
 
-    POSIX executes one `os.replace` (or `replace_fn`). Windows retries transient `PermissionError` /
-    `WinError 5` / `WinError 32` with jittered exponential backoff capped at `min(1.0, timeout)`,
-    revalidating `verify_dir` and `dst` before each retry.
+    POSIX executes one `os.replace` (or `replace_fn`). Windows pins `dst.parent` across each
+    attempt and retries transient `PermissionError` / `WinError 5` / `WinError 32` with jittered
+    exponential backoff capped at `min(1.0, timeout)`.
     """
     _replace = replace_fn or os.replace
     if not is_windows():
         _replace(src, dst)
         return
-    if verify_dir is None and anchor is not None:
+    pin_dir = None
+    if verify_dir is None and (hasattr(ctypes, "WinDLL") or replace_fn in (None, os.replace)):
+        from . import _win32_security
         dst_parent = Path(dst).parent
-        verify_dir = lambda: ensure_private_dir(dst_parent, create=False, anchor=anchor)
+        req_priv = (anchor is not None) if private is None else bool(private)
+        pin_dir = lambda: _win32_security.win32_pin_directory(
+            dst_parent, anchor=anchor, require_leaf_private=req_priv
+        )
     _atomic_replace_with_retry(
         src,
         dst,
         verify_dir=verify_dir,
+        pin_dir=pin_dir,
         timeout=timeout,
         monotonic=monotonic,
         sleep=sleep,
@@ -210,16 +220,11 @@ def atomic_write_bytes(
     payload = bytes(data)
     tmp_path = _write_sibling_temp(dst.parent, payload, mode=mode, private=private, anchor=anchor)
     try:
-        verify_dir = (
-            (lambda: ensure_private_dir(dst.parent, create=False, anchor=anchor))
-            if (is_windows() and private)
-            else None
-        )
         atomic_replace(
             tmp_path,
             dst,
             anchor=anchor if private else None,
-            verify_dir=verify_dir,
+            private=private,
             timeout=timeout,
             monotonic=monotonic,
             sleep=sleep,
@@ -242,7 +247,7 @@ def _win32_move_no_replace(src, dst):
 
 
 def publish_immutable_bytes(path, data, *, anchor=None):
-    """Create-only immutable publication (`os.link` or non-replace fallback).
+    """Create-only immutable publication (`os.link`, or Win32 non-replace move on Windows when links are unsupported).
 
     Returns True if created, False if destination already existed (caller must verify full-envelope digest).
     """
@@ -251,28 +256,23 @@ def publish_immutable_bytes(path, data, *, anchor=None):
         raise ValueError(f"unsafe symlink target: {dst.name}")
     tmp_path = _write_sibling_temp(dst.parent, bytes(data), mode=0o600, private=True, anchor=anchor)
     try:
-        try:
-            os.link(tmp_path, dst)
-            return True
-        except FileExistsError:
-            return False
-        except OSError as exc:
-            unsupported = (
-                getattr(exc, "errno", None) in _WIN_UNSUPPORTED_LINK_ERRNOS
-                or getattr(exc, "winerror", None) in _WIN_UNSUPPORTED_LINK_WINERRORS
-            )
-            if not unsupported:
-                raise
-            if is_windows():
-                return _win32_move_no_replace(tmp_path, dst)
+        pin_ctx = nullcontext()
+        if is_windows():
+            from . import _win32_security
+            pin_ctx = _win32_security.win32_pin_directory(dst.parent, anchor=anchor, require_leaf_private=True)
+        with pin_ctx:
             try:
-                fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                os.link(tmp_path, dst)
+                return True
             except FileExistsError:
                 return False
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(bytes(data))
-                handle.flush()
-                os.fsync(handle.fileno())
-            return True
+            except OSError as exc:
+                unsupported = (
+                    getattr(exc, "errno", None) in _WIN_UNSUPPORTED_LINK_ERRNOS
+                    or getattr(exc, "winerror", None) in _WIN_UNSUPPORTED_LINK_WINERRORS
+                )
+                if is_windows() and unsupported:
+                    return _win32_move_no_replace(tmp_path, dst)
+                raise
     finally:
         tmp_path.unlink(missing_ok=True)

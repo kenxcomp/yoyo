@@ -25,7 +25,6 @@ from platform_compat import (
     atomic_write_bytes,
     ensure_private_dir,
     executable_basename,
-    is_apple_tooling_supported,
     is_symlink_or_reparse_point,
     is_windows,
     normalize_executable_name,
@@ -869,7 +868,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
             exec_env[k] = v
             exec_idx += 1
             continue
-        if Path(tok).name == "command":
+        if normalize_executable_name(tok) == "command":
             behind = invocation_error.skip_wrapper_options("command", raw_tokens, exec_idx + 1)
             if behind is not None:
                 if any(t != "--" for t in raw_tokens[exec_idx + 1:behind]):
@@ -884,7 +883,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     suite_cwd, env_overrides, unwrapped = _peel_env_and_wrappers(raw_tokens, eff_cwd)
     if not unwrapped or not exec_argv:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: missing executable command")
-    for cmd0 in (Path(exec_argv[0]).name, Path(_executable_words(unwrapped)[0]).name):
+    for cmd0 in (normalize_executable_name(exec_argv[0]), normalize_executable_name(_executable_words(unwrapped)[0])):
         if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
             raise ValueError(
                 f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
@@ -901,10 +900,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
 
 
 def _safe_split_tokens(segment):
-    try:
-        return shlex.split(segment, posix=True)
-    except ValueError:
-        return segment.split()
+    return invocation_error.split_shell_tokens(segment)
 
 
 # A redirection with its file descriptor, the start of a process substitution, and the pieces of a shell text that are
@@ -920,12 +916,16 @@ _CONTINUATION_RE = re.compile(r"\\(?:\n|$)|(\\.)", re.DOTALL)
 def _double_quoted(text, index):
     """The index behind the string in double quotes at `index`, and its value. A nested part stays as it is written."""
     value, end = "", index + 1
+    is_unc = bool(invocation_error._WIN_UNC_DQ_RE.match(text, end))
     while end < len(text) and text[end] != '"':
         start, end = end, _nested_end(text, end)
         if end == start:
             end += 2 if text[start] == "\\" else 1
         piece = text[start:end]
-        value += {"\\\n": "", '\\"': '"', "\\\\": "\\", "\\$": "$", "\\`": "`"}.get(piece, piece)
+        if is_unc and start == index + 1 and piece == "\\\\":
+            value += piece
+        else:
+            value += {"\\\n": "", '\\"': '"', "\\\\": "\\", "\\$": "$", "\\`": "`"}.get(piece, piece)
     return (end + 1, value) if end < len(text) else (index + 1, '"')
 
 
@@ -939,6 +939,7 @@ def _read_shell(segment):
     function reads its content."""
     out, words, index, state, is_redirected = [], [], 0, "blank", False
     comments = _comments(segment)
+    has_backslash = "\\" in segment
     while index < len(segment):
         # The comment behind any other command is still read, so that no tier outside of heavy builds changes.
         end = comments.get(index)
@@ -963,6 +964,11 @@ def _read_shell(segment):
             if not is_process and not piece.startswith("$(("):
                 cut = 2 if piece[0] == "$" else 1
                 piece = piece[:cut] + _read_shell(piece[cut:-1])[0] + piece[-1]
+        elif has_backslash and state != "word" and (
+            win_m := invocation_error._WIN_PATH_TOKEN_RE.match(segment, index)
+        ):
+            end = win_m.end()
+            piece = value = segment[index:end]
         elif segment[index] == '"':
             end, value = _double_quoted(segment, index)
             piece = _CONTINUATION_RE.sub(r"\1", segment[index:end])
@@ -1100,7 +1106,7 @@ class PushTrace:
                 if name == "GIT_DIR":
                     removed = words[0] == "unset" or "-n" in words
                     self.git_dir = None if removed else value if assigned else self.git_dir or self.shell_git_dir
-        elif Path(words[0]).name == "git":
+        elif normalize_executable_name(words[0]) == "git":
             self._git(words[1:], directory, git_dir)
         return directory, git_dir
 
@@ -1250,7 +1256,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
             continue
 
         executed = _executable_words(unwrapped)
-        first_base = Path(executed[0]).name
+        first_base = normalize_executable_name(executed[0])
 
         # Recursively expand sh/bash/zsh -c "..." (or stdin heredoc) and eval "..."
         if first_base in SHELL_BINARIES:
@@ -2294,7 +2300,7 @@ def _git_info(path):
     try:
         top = Path(git(path, "rev-parse", "--show-toplevel")).resolve(strict=True)
         dot_git = top / ".git"
-        if is_symlink_or_reparse_point(dot_git):
+        if is_windows() and is_symlink_or_reparse_point(dot_git):
             return None
         if dot_git.is_file():
             lines = dot_git.read_text(encoding="utf-8").splitlines()
@@ -2308,6 +2314,8 @@ def _git_info(path):
             raw_path = Path(git(top, "rev-parse", "--git-dir"))
         gdir_unres = raw_path if raw_path.is_absolute() else Path(os.path.normpath(os.path.join(str(top), str(raw_path))))
         gdir = gdir_unres.resolve(strict=True)
+        if not is_windows() and is_symlink_or_reparse_point(dot_git) and dot_git.is_dir():
+            gdir_unres = gdir
         cdir = common(top)
         head = git(top, "rev-parse", "--verify", "HEAD")
         branch = git(top, "branch", "--show-current")
@@ -2733,7 +2741,7 @@ def _detect_segment_tampering(raw_seg, tokens, ctx, *, heredoc_body="", seg_cwd=
     """Detect direct state-file writes or child-worktree state-mutation commands on one segment."""
     if "t3-workflow-state.json" in raw_seg or (heredoc_body and "t3-workflow-state.json" in heredoc_body):
         is_official = any(
-            Path(t).name in ("t3-workflow-state.sh", "t3-test-gate.py", "panel.py", "t3-quality.py")
+            executable_basename(t) in ("t3-workflow-state.sh", "t3-test-gate.py", "panel.py", "t3-quality.py")
             for t in tokens
         )
         if not is_official and _segment_mutates_state_file(
@@ -2745,7 +2753,7 @@ def _detect_segment_tampering(raw_seg, tokens, ctx, *, heredoc_body="", seg_cwd=
             )
 
     if ctx["role"] == "child-delegate":
-        if any(Path(t).name == "t3-test-gate.py" for t in tokens):
+        if any(executable_basename(t) == "t3-test-gate.py" for t in tokens):
             forbidden_ops = {
                 "unlock-final", "grant-override", "record-full-failure",
                 "record-failure-cause", "abort-run",
@@ -2755,7 +2763,7 @@ def _detect_segment_tampering(raw_seg, tokens, ctx, *, heredoc_body="", seg_cwd=
                     "CHILD_WORKTREE_CANNOT_UNLOCK",
                     "Child delegate worktrees are permanently locked to focused-only and cannot mutate host testGate state.",
                 )
-        if any(Path(t).name == "t3-workflow-state.sh" for t in tokens) and "update-test-gate" in tokens:
+        if any(executable_basename(t) == "t3-workflow-state.sh" for t in tokens) and "update-test-gate" in tokens:
             return (
                 "CHILD_WORKTREE_CANNOT_UNLOCK",
                 "Child delegate worktrees cannot modify host testGate state.",
@@ -4387,7 +4395,7 @@ def _atomic_write_json(path, data):
     verify_ordinary_parent(path)
     require(not is_symlink_or_reparse_point(path), f"refusing symlink config: {path}")
     payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    atomic_write_bytes(path, payload, mode=0o644, private=False)
+    atomic_write_bytes(path, payload, mode=0o600, private=False)
 
 
 def _hook_command_for(harness, script_path):

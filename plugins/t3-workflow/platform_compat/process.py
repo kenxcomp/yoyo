@@ -213,7 +213,13 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
         raise FileNotFoundError(errno.ENOENT, "empty executable", "")
     prog = str(exec_argv[0])
     _reject_batch_target(prog)
-    pathext = _parse_pathext(env)
+    search_env = os.environ if env is None else env
+    pathext = _parse_pathext(search_env)
+    pathext_variants = []
+    for e in pathext:
+        for suffix in dict.fromkeys((e, e.lower())):
+            if suffix not in pathext_variants:
+                pathext_variants.append(suffix)
     cwd_path = Path(cwd) if cwd is not None else Path.cwd()
 
     if _is_explicit_path(prog):
@@ -228,10 +234,7 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
                 raise PermissionError(errno.EACCES, "executable target is a directory", cand)
             raise FileNotFoundError(errno.ENOENT, f"executable not found: {prog}", cand)
         saw_dir = False
-        probes = [cand]
-        for e in pathext:
-            for suffix in dict.fromkeys((e, e.lower())):
-                probes.append(cand + suffix)
+        probes = [*(cand + suffix for suffix in pathext_variants), cand]
         for probe in probes:
             kind = _check_candidate_file(probe)
             if kind == "file":
@@ -244,15 +247,10 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
             raise PermissionError(errno.EACCES, "executable target is a directory", cand)
         raise FileNotFoundError(errno.ENOENT, f"executable not found: {prog}", cand)
 
-    path_val = _env_ci(env, "PATH") or ""
+    path_val = _env_ci(search_env, "PATH") or ""
     _, ext = os.path.splitext(prog)
     ext_lower = ext.lower()
     pathext_lower = {e.lower() for e in pathext}
-    pathext_variants = []
-    for e in pathext:
-        for suffix in dict.fromkeys((e, e.lower())):
-            if suffix not in pathext_variants:
-                pathext_variants.append(suffix)
     if ext and ext_lower in pathext_lower:
         names = (prog,)
     elif ext:

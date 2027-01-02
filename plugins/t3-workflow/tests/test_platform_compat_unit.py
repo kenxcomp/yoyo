@@ -1,12 +1,18 @@
 """Blue unit tests for platform_compat primitives and adopted module boundaries."""
 import ast
+from contextlib import contextmanager
+import ctypes
 import errno
 import itertools
+import json
 import os
 from pathlib import Path
 import signal
+import stat
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -50,6 +56,7 @@ from platform_compat import (
     signal_name,
     windows_unverified_run_guidance,
 )
+from platform_compat import _win32_launch, _win32_security, locks
 from platform_compat.locks import _atomic_replace_with_retry
 from platform_compat.security import (
     ACCESS_ALLOWED_ACE_TYPE,
@@ -66,7 +73,7 @@ from platform_compat.security import (
     WRITE_DAC,
     WRITE_OWNER,
 )
-from policy import heavy_build, invocation_error, pause_fence, process_identity, stale_run, test_gate
+from policy import heavy_build, invocation_error, pause_fence, preferences, process_identity, stale_run, test_gate
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -382,6 +389,26 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
         self.assertNotIsInstance(ctx.exception, (FileNotFoundError, PermissionError))
         self.assertIn("python.exe -m pytest", str(ctx.exception))
 
+    def test_resolve_windows_executable_env_none_and_explicit_extensionless_pathext_order(self):
+        # C12: env=None falls back to os.environ PATH/PATHEXT.
+        bin_dir = self.tmp / "envbin"
+        bin_dir.mkdir()
+        exe_file = bin_dir / "tool.exe"
+        exe_file.write_bytes(b"MZ")
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir), "PATHEXT": ".EXE;.CMD;.BAT"}):
+            self.assertEqual(resolve_windows_executable(["tool"], cwd=self.tmp, env=None), str(exe_file))
+
+        # C13: explicit extensionless path with both bare POSIX shim and .cmd sibling selects .cmd and raises PF-1.
+        nm_bin = self.tmp / "node_modules" / ".bin"
+        nm_bin.mkdir(parents=True)
+        (nm_bin / "jest").write_text("#!/bin/sh\n", encoding="utf-8")
+        (nm_bin / "jest.cmd").write_text("@echo off\n", encoding="utf-8")
+        env = {"PATH": str(bin_dir), "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
+        with self.assertRaises(OSError) as ctx:
+            resolve_windows_executable(["node_modules/.bin/jest"], cwd=self.tmp, env=env)
+        self.assertNotIsInstance(ctx.exception, (FileNotFoundError, PermissionError))
+        self.assertIn("PF-1", str(ctx.exception))
+
 
 class LocksAndSecurityPosixUnitTests(PlatformCompatUnitBase):
     def test_atomic_replace_retry_backoff_revalidation_and_exhaustion(self):
@@ -481,6 +508,25 @@ class LocksAndSecurityPosixUnitTests(PlatformCompatUnitBase):
         with open_checked_lock_file(lock_file, write=True, anchor=self.tmp, private_dir=True) as fh:
             acquire_file_lock(fh, exclusive=True, blocking=False)
             release_file_lock(fh)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only immutable link failure test")
+    def test_publish_immutable_bytes_posix_link_error_leaves_destination_absent(self):
+        # C9: on POSIX, os.link EPERM raises directly without falling back to O_CREAT|O_EXCL.
+        priv = ensure_private_dir(self.tmp / "imm_priv", create=True, anchor=self.tmp)
+        dst = priv / "cmd.json"
+        with mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "operation not permitted")):
+            with self.assertRaises(OSError) as ctx:
+                publish_immutable_bytes(dst, b'{"id":1}', anchor=self.tmp)
+        self.assertEqual(ctx.exception.errno, errno.EPERM)
+        self.assertFalse(dst.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only FIFO non-blocking read test")
+    def test_read_checked_bytes_rejects_fifo_without_blocking(self):
+        # C10: FIFO with no writer fails promptly via O_NONBLOCK + S_ISREG rejection.
+        fifo = self.tmp / "pipe.fifo"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(ValueError, "missing or unsafe file"):
+            read_checked_bytes(fifo, anchor=self.tmp)
 
 
 class AdoptedModulesUnitTests(PlatformCompatUnitBase):
@@ -597,6 +643,442 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
             seen2, _ = stale_run.end_group(gate2, {"pid": 1, "pgid": 2}, (), sent2, own_child=own_child)
         self.assertEqual(sent2, ["SIGKILL"])
         self.assertEqual(own_calls, [("SIGTERM", 100.0), ("SIGKILL", 100.0)])
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file mode regression")
+    def test_manage_hooks_preserves_0600_mode_on_install_and_uninstall(self):
+        # C1: hook config writes must keep 0o600 mode (never widen to 0o644).
+        claude_dir = self.home / ".claude"
+        claude_dir.mkdir(mode=0o700)
+        cfg = claude_dir / "settings.json"
+        cfg.write_text('{"apiKeyHelper": "secret"}\n', encoding="utf-8")
+        os.chmod(cfg, 0o600)
+        script = self.tmp / "t3-test-gate.py"
+        script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        res_in = test_gate.manage_hooks(harnesses=["claude"], mode="install", home_dir=self.home, script_path=script)
+        self.assertTrue(res_in["ok"])
+        self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
+
+        res_un = test_gate.manage_hooks(harnesses=["claude"], mode="uninstall", home_dir=self.home, script_path=script)
+        self.assertTrue(res_un["ok"])
+        self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX symlink ancestor regressions")
+    def test_posix_symlinked_ancestors_and_windows_mode_rejection(self):
+        # C2(a): POSIX allows symlinked ~/.config for preferences read/save/inherit.
+        real_cfg = self.tmp / "real_config"
+        real_cfg.mkdir()
+        (self.home / ".config").symlink_to(real_cfg, target_is_directory=True)
+        keys = {"project": "e" * 64, "thread": "a" * 64, "task": "f" * 64}
+        view0 = preferences.read_preferences(keys)
+        saved = preferences.save_preferences(keys, revision=view0["revision"], scope="thread", tier="deep")
+        self.assertEqual(saved["effective"]["tier"], "deep")
+        dst_thread = "b" * 64
+        self.assertTrue(preferences.copy_scope_layer_if_absent("thread", keys["thread"], dst_thread))
+        self.assertEqual(preferences.read_preferences(dict(keys, thread=dst_thread))["effective"]["tier"], "deep")
+
+        # C2(b): POSIX allows symlinked ~/.claude for manage_hooks install.
+        real_claude = self.tmp / "real_claude"
+        real_claude.mkdir()
+        (self.home / ".claude").symlink_to(real_claude, target_is_directory=True)
+        script = self.tmp / "t3-test-gate.py"
+        script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        res = test_gate.manage_hooks(harnesses=["claude"], mode="install", home_dir=self.home, script_path=script)
+        self.assertTrue(res["ok"])
+        self.assertTrue((real_claude / "settings.json").is_file())
+
+        # C2(c): POSIX allows symlinked .git directory for discover_context.
+        real_repo = self.tmp / "real_repo"
+        real_repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(real_repo)], check=True, capture_output=True, timeout=10)
+        subprocess.run(["git", "-C", str(real_repo), "config", "user.email", "t@e.invalid"], check=True, capture_output=True, timeout=10)
+        subprocess.run(["git", "-C", str(real_repo), "config", "user.name", "T"], check=True, capture_output=True, timeout=10)
+        (real_repo / "a.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(real_repo), "add", "."], check=True, capture_output=True, timeout=10)
+        subprocess.run(["git", "-C", str(real_repo), "commit", "-qm", "init"], check=True, capture_output=True, timeout=10)
+        linked_wt = self.tmp / "linked_repo"
+        linked_wt.mkdir()
+        (linked_wt / ".git").symlink_to(real_repo / ".git", target_is_directory=True)
+        state_file = real_repo / ".git" / "t3-workflow-state.json"
+        state_file.write_text(json.dumps({
+            "schemaVersion": 1,
+            "stage": "stage2-implementing",
+            "worktreeRoot": str(linked_wt.resolve()),
+            "taskBranch": "main",
+            "testGate": test_gate.default_test_gate(),
+        }), encoding="utf-8")
+        ctx = test_gate.discover_context(linked_wt)
+        self.assertIsNotNone(ctx)
+        self.assertEqual(ctx["role"], "host")
+
+        # C2(d) + C15: Windows-mode rejects reparse ~/.config and normalizes unsafe lock-file ValueError
+        # without swallowing ValueError raised inside the `with` body.
+        with mock.patch.object(preferences, "is_windows", return_value=True), \
+                mock.patch.object(preferences, "is_symlink_or_reparse_point", side_effect=lambda p: p.name == ".config"):
+            with self.assertRaisesRegex(ValueError, "unsafe strategy path"):
+                preferences.read_preferences(keys)
+            with self.assertRaisesRegex(ValueError, "unsafe strategy path"):
+                preferences.copy_scope_layer_if_absent("thread", keys["thread"], "c" * 64)
+
+        @contextmanager
+        def failing_lock(*_a, **_kw):
+            raise ValueError("unsafe lock permissions: strategy.lock")
+            yield  # pragma: no cover
+
+        with mock.patch.object(preferences, "open_checked_lock_file", side_effect=failing_lock):
+            with self.assertRaisesRegex(ValueError, "unsafe strategy directory"):
+                with preferences.locked_strategy():
+                    pass
+
+        with self.assertRaisesRegex(ValueError, "caller body boom"):
+            with preferences.locked_strategy():
+                raise ValueError("caller body boom")
+
+    def test_windows_path_command_strings_match_argv_classification_and_runner(self):
+        # C3: drive, UNC, relative virtualenv, and quoted Windows paths preserve backslashes.
+        policy = test_gate.DEFAULT_POLICY
+        cases = [
+            (
+                r"C:\Python313\python.exe -m pytest tests/test_a.py",
+                [r"C:\Python313\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r".venv\Scripts\python.exe -m pytest tests/test_a.py",
+                [r".venv\Scripts\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r".\.venv\Scripts\pytest.exe tests/test_a.py",
+                [r".\.venv\Scripts\pytest.exe", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"..\tools\python.exe -m pytest tests/test_a.py",
+                [r"..\tools\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"Scripts\python.exe -m pytest tests/test_a.py",
+                [r"Scripts\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"\\server\share\python.exe -m pytest tests/test_a.py",
+                [r"\\server\share\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r'"C:\Program Files\Python313\python.exe" -m pytest tests/test_a.py',
+                [r"C:\Program Files\Python313\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"'C:\Program Files\Python313\python.exe' -m pytest tests/test_a.py",
+                [r"C:\Program Files\Python313\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r'"\\server\share\python.exe" -m pytest tests/test_a.py',
+                [r"\\server\share\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+        ]
+        for cmd, argv, expected_tier, expected_runner in cases:
+            with self.subTest(cmd=cmd):
+                cls_cmd = test_gate.classify_command(cmd, str(self.tmp), policy)
+                cls_argv = test_gate.classify_segment(cmd, argv, policy)
+                self.assertEqual(cls_cmd["tier"], expected_tier)
+                self.assertEqual(cls_argv[0], expected_tier)
+                self.assertEqual(cls_cmd["framework"], cls_argv[1])
+                self.assertEqual(invocation_error.detect_runner(command=cmd), expected_runner)
+                self.assertEqual(invocation_error.detect_runner(exec_argv=argv), expected_runner)
+                spec_cmd = test_gate.parse_final_gate_invocation(cmd, None, str(self.tmp))
+                spec_argv = test_gate.parse_final_gate_invocation(None, argv, str(self.tmp))
+                self.assertEqual(spec_cmd["argv"], spec_argv["argv"])
+                self.assertEqual(spec_cmd["exec_argv"], spec_argv["exec_argv"])
+
+        # POSIX escapes remain intact.
+        self.assertEqual(test_gate._safe_split_tokens(r"echo a\ b a\;b"), ["echo", "a b", "a;b"])
+        self.assertEqual(test_gate._read_shell(r"echo a\ b a\;b")[1], ["echo", "a b", "a;b"])
+
+    def test_executable_normalization_shells_push_trace_and_tampering(self):
+        # C4: bash.exe final-gate blocking, git.exe PushTrace, bash.exe -c nested classification, backslash tampering.
+        policy = test_gate.DEFAULT_POLICY
+        for bad_cmd, bad_argv in (
+            (r"C:\Git\bin\bash.exe -c 'pytest'", None),
+            (None, [r"C:\Git\bin\bash.exe", "-c", "pytest"]),
+            (r"command.exe -p pytest", None),
+        ):
+            with self.subTest(bad_cmd=bad_cmd, bad_argv=bad_argv):
+                with self.assertRaisesRegex(ValueError, "UNSAFE_FINAL_GATE_SHELL"):
+                    test_gate.parse_final_gate_invocation(bad_cmd, bad_argv, str(self.tmp))
+
+        trace = test_gate.PushTrace(self.tmp)
+        trace.segment(r"C:\Git\cmd\git.exe push origin main")
+        self.assertEqual(len(trace.pushes), 1)
+        self.assertEqual(trace.pushes[0]["args"], ["origin", "main"])
+
+        nested = test_gate.classify_command(r"C:\Git\bin\bash.exe -c 'pytest tests/a.py'", str(self.tmp), policy)
+        self.assertEqual(nested["tier"], "focused")
+        self.assertEqual(nested["framework"], "pytest")
+
+        child_ctx = {"role": "child-delegate", "stateFile": self.tmp / "t3-workflow-state.json"}
+        tamper_cmd = r"python.exe plugins\t3-workflow\scripts\t3-test-gate.py unlock-final"
+        tamper_toks = test_gate._read_shell(tamper_cmd)[1]
+        self.assertEqual(test_gate._detect_segment_tampering(tamper_cmd, tamper_toks, child_ctx)[0],
+                         "CHILD_WORKTREE_CANNOT_UNLOCK")
+        sh_cmd = r"bash.exe plugins\t3-workflow\scripts\t3-workflow-state.sh update-test-gate"
+        sh_toks = test_gate._read_shell(sh_cmd)[1]
+        self.assertEqual(test_gate._detect_segment_tampering(sh_cmd, sh_toks, child_ctx)[0],
+                         "CHILD_WORKTREE_CANNOT_UNLOCK")
+
+
+class Win32BackendContractUnitTests(PlatformCompatUnitBase):
+    def test_win32_security_leaf_acl_anchor_equal_walk_bounds_share_flags_and_error_file_exists(self):
+        # C5a: _pin_directory_chain with dir_path == anchor and require_leaf_private=True rejects unsafe ACL.
+        closed = []
+        fake_k32 = mock.MagicMock()
+        fake_k32.CloseHandle.side_effect = lambda h: closed.append(h) or 1
+        unsafe_info = Win32SecurityInfo("S-1-5-21-1", "S-1-5-21-1", True, False, (), True)
+        with mock.patch.object(_win32_security, "_dlls", return_value=(fake_k32, mock.MagicMock())), \
+                mock.patch.object(_win32_security, "_open_pinned_dir", return_value=101), \
+                mock.patch.object(_win32_security, "inspect_handle_security", return_value=unsafe_info):
+            with self.assertRaisesRegex(ValueError, "unsafe directory permissions"):
+                with _win32_security._pin_directory_chain(self.tmp, anchor=self.tmp, require_leaf_private=True):
+                    pass
+        self.assertEqual(closed, [101])
+
+        # C5b: _resolve_walk_bounds with anchor=None walks up to deepest existing ancestor when create=True.
+        nested_missing = self.tmp / "a" / "b" / "c"
+        self.assertEqual(_win32_security._resolve_walk_bounds(nested_missing, None, create=True),
+                         (self.tmp, ("a", "b", "c")))
+        self.assertEqual(_win32_security._resolve_walk_bounds(nested_missing, None, create=False),
+                         (self.tmp / "a" / "b", ("c",)))
+
+        # C8: _open_pinned_dir omits FILE_SHARE_DELETE.
+        share_modes = []
+        k32_open = mock.MagicMock()
+
+        def fake_create_file(path, access, share, sa, disp, flags, tmpl):
+            share_modes.append(share)
+            return 202
+
+        def fake_get_info(h, info_ptr):
+            info_ptr._obj.dwFileAttributes = _win32_security.FILE_ATTRIBUTE_DIRECTORY
+            return 1
+
+        k32_open.CreateFileW.side_effect = fake_create_file
+        k32_open.GetFileInformationByHandle.side_effect = fake_get_info
+        with mock.patch.object(_win32_security, "_dlls", return_value=(k32_open, mock.MagicMock())):
+            h = _win32_security._open_pinned_dir(self.tmp)
+        self.assertEqual(h, 202)
+        self.assertEqual(share_modes, [_win32_security.FILE_SHARE_READ | _win32_security.FILE_SHARE_WRITE])
+        self.assertEqual(share_modes[0] & _win32_security.FILE_SHARE_DELETE, 0)
+
+        # C8 in locks: atomic_replace holds win32_pin_directory open across os.replace.
+        src = self.tmp / "pin.tmp"
+        dst = self.tmp / "pin.dst"
+        src.write_bytes(b"v2")
+        dst.write_bytes(b"v1")
+        pin_events = []
+
+        @contextmanager
+        def fake_pin(dir_path, *, anchor=None, require_leaf_private=False):
+            pin_events.append(("enter", dir_path, anchor, require_leaf_private))
+            try:
+                yield 303
+            finally:
+                pin_events.append(("exit", dir_path))
+
+        real_replace = os.replace
+
+        def tracking_replace(s, d):
+            pin_events.append(("replace", s, d))
+            return real_replace(s, d)
+
+        with mock.patch.object(locks, "is_windows", return_value=True), \
+                mock.patch.object(locks, "is_symlink_or_reparse_point", return_value=False), \
+                mock.patch.object(_win32_security, "win32_pin_directory", side_effect=fake_pin), \
+                mock.patch.object(os, "replace", side_effect=tracking_replace):
+            locks.atomic_replace(src, dst, anchor=self.tmp, replace_fn=os.replace)
+        self.assertEqual([e[0] for e in pin_events], ["enter", "replace", "exit"])
+        self.assertEqual(pin_events[0][3], True)
+
+        # C14: win32_create_private_temp_file retries on ERROR_FILE_EXISTS (80).
+        k32_tmp = mock.MagicMock()
+        attempts = [0]
+
+        def create_temp_file(*_a):
+            attempts[0] += 1
+            return _win32_security.INVALID_HANDLE_VALUE if attempts[0] == 1 else 404
+
+        k32_tmp.CreateFileW.side_effect = create_temp_file
+        dummy_file = mock.MagicMock()
+
+        @contextmanager
+        def fake_sa(**_kw):
+            yield _win32_security._SECURITY_ATTRIBUTES(), None, None
+
+        @contextmanager
+        def fake_chain(*_a, **_kw):
+            yield 1
+
+        with mock.patch.object(_win32_security, "_dlls", return_value=(k32_tmp, mock.MagicMock())), \
+                mock.patch.object(_win32_security, "_pin_directory_chain", side_effect=fake_chain), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(_win32_security, "_handle_to_file_obj", return_value=dummy_file), \
+                mock.patch.object(ctypes, "get_last_error", return_value=_win32_security.ERROR_FILE_EXISTS, create=True):
+            cand, fobj = _win32_security.win32_create_private_temp_file(self.tmp)
+        self.assertEqual(attempts[0], 2)
+        self.assertIs(fobj, dummy_file)
+        self.assertEqual(cand.parent, self.tmp)
+
+    def test_win32_launch_requires_job_list_and_closes_pipes_without_leaks(self):
+        # C7: JOB_LIST attribute failure propagates before CreateProcessW is ever called.
+        def make_fake_k32(*, fail_job_list=False):
+            k32 = mock.MagicMock()
+            k32.closed_handles = []
+            k32.deleted_attr_lists = 0
+            k32.next_handle = 1000
+
+            def alloc():
+                k32.next_handle += 1
+                return k32.next_handle
+
+            k32.CreateJobObjectW.side_effect = lambda *_a: alloc()
+            k32.SetInformationJobObject.return_value = 1
+            k32.CreatePipe.side_effect = lambda r_p, w_p, *_a: (
+                setattr(r_p._obj, "value", alloc()) or setattr(w_p._obj, "value", alloc()) or 1
+            )
+            k32.SetHandleInformation.return_value = 1
+            k32.GetStdHandle.return_value = 500
+            k32.GetCurrentProcess.return_value = 1
+            k32.DuplicateHandle.side_effect = lambda _a, _b, _c, dup_p, *_r: (
+                setattr(dup_p._obj, "value", alloc()) or 1
+            )
+
+            def init_attr(buf, count, _f, size_p):
+                if buf is None:
+                    size_p._obj.value = 64
+                    return 0
+                return 1
+
+            k32.InitializeProcThreadAttributeList.side_effect = init_attr
+
+            def upd_attr(_buf, _f, attr, *_r):
+                if fail_job_list and attr == _win32_launch.PROC_THREAD_ATTRIBUTE_JOB_LIST:
+                    return 0
+                return 1
+
+            k32.UpdateProcThreadAttribute.side_effect = upd_attr
+            k32.DeleteProcThreadAttributeList.side_effect = lambda _b: setattr(
+                k32, "deleted_attr_lists", k32.deleted_attr_lists + 1
+            )
+
+            def create_proc(*args):
+                pi = args[-1]._obj
+                pi.hProcess = alloc()
+                pi.hThread = alloc()
+                pi.dwProcessId = 4242
+                return 1
+
+            k32.CreateProcessW.side_effect = create_proc
+            k32.IsProcessInJob.side_effect = lambda _p, _j, flag_p: (setattr(flag_p._obj, "value", 1) or 1)
+            k32.TerminateJobObject.return_value = 1
+            k32.TerminateProcess.return_value = 1
+            k32.CloseHandle.side_effect = lambda h: k32.closed_handles.append(
+                h.value if hasattr(h, "value") else h
+            ) or 1
+            return k32
+
+        @contextmanager
+        def fake_sa(**_kw):
+            yield _win32_security._SECURITY_ATTRIBUTES(), None, None
+
+        k32_c7 = make_fake_k32(fail_job_list=True)
+        with mock.patch.object(_win32_launch, "_k32", return_value=k32_c7), \
+                mock.patch.object(_win32_launch, "resolve_windows_executable", return_value=r"C:\Python\python.exe"), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(ctypes, "get_last_error", return_value=87, create=True), \
+                mock.patch.object(ctypes, "WinError", side_effect=lambda err=0: OSError(f"WinError {err}"), create=True):
+            with self.assertRaisesRegex(OSError, "WinError 87"):
+                _win32_launch.WindowsLaunch(["python.exe"], cwd=self.tmp, env={})
+        self.assertEqual(k32_c7.CreateProcessW.call_count, 0)
+        self.assertEqual(k32_c7.deleted_attr_lists, 1)
+
+        # C11(a): failure in second open_osfhandle closes stdout stream and err_r handle each exactly once.
+        k32_c11a = make_fake_k32()
+        opened_streams = []
+        closed_fds = []
+        osf_calls = [0]
+
+        def fake_open_osfhandle(hval, _flags):
+            osf_calls[0] += 1
+            if osf_calls[0] == 1:
+                return 701
+            raise OSError("second open_osfhandle failed")
+
+        class DummyStream:
+            def __init__(self, fd):
+                self.fd = fd
+                self.close_count = 0
+
+            def close(self):
+                self.close_count += 1
+
+        def fake_fdopen(fd, *_a, **_kw):
+            s = DummyStream(fd)
+            opened_streams.append(s)
+            return s
+
+        fake_msvcrt = types.SimpleNamespace(open_osfhandle=fake_open_osfhandle)
+        with mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}), \
+                mock.patch.object(_win32_launch, "_k32", return_value=k32_c11a), \
+                mock.patch.object(_win32_launch, "resolve_windows_executable", return_value=r"C:\Python\python.exe"), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(os, "fdopen", side_effect=fake_fdopen), \
+                mock.patch.object(os, "close", side_effect=lambda fd: closed_fds.append(fd)), \
+                mock.patch.object(ctypes, "get_last_error", return_value=0, create=True):
+            with self.assertRaisesRegex(OSError, "second open_osfhandle failed"):
+                _win32_launch.WindowsLaunch(["python.exe"], cwd=self.tmp, env={})
+        self.assertEqual(len(opened_streams), 1)
+        self.assertEqual(opened_streams[0].close_count, 1)
+        self.assertEqual(closed_fds, [])
+        # Every Win32 handle allocated except the adopted out_r (1002) is closed exactly once.
+        self.assertEqual(len(k32_c11a.closed_handles), len(set(k32_c11a.closed_handles)))
+        self.assertNotIn(1002, k32_c11a.closed_handles)  # transferred to CRT fd 701 -> DummyStream
+        self.assertIn(1004, k32_c11a.closed_handles)     # err_r closed once on open_osfhandle error
+
+        # C11(b): failure in second os.fdopen closes stdout stream once and err_fd once (never CloseHandle(err_r)).
+        k32_c11b = make_fake_k32()
+        opened_streams.clear()
+        closed_fds.clear()
+        fd_seq = iter([801, 802])
+
+        def fake_fdopen_second_fail(fd, *_a, **_kw):
+            if fd == 802:
+                raise OSError("second fdopen failed")
+            s = DummyStream(fd)
+            opened_streams.append(s)
+            return s
+
+        fake_msvcrt_b = types.SimpleNamespace(open_osfhandle=lambda _h, _f: next(fd_seq))
+        with mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt_b}), \
+                mock.patch.object(_win32_launch, "_k32", return_value=k32_c11b), \
+                mock.patch.object(_win32_launch, "resolve_windows_executable", return_value=r"C:\Python\python.exe"), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(os, "fdopen", side_effect=fake_fdopen_second_fail), \
+                mock.patch.object(os, "close", side_effect=lambda fd: closed_fds.append(fd)), \
+                mock.patch.object(ctypes, "get_last_error", return_value=0, create=True):
+            with self.assertRaisesRegex(OSError, "second fdopen failed"):
+                _win32_launch.WindowsLaunch(["python.exe"], cwd=self.tmp, env={})
+        self.assertEqual(len(opened_streams), 1)
+        self.assertEqual(opened_streams[0].close_count, 1)
+        self.assertEqual(closed_fds, [802])
+        self.assertEqual(len(k32_c11b.closed_handles), len(set(k32_c11b.closed_handles)))
+        self.assertNotIn(1002, k32_c11b.closed_handles)
+        self.assertNotIn(1004, k32_c11b.closed_handles)
 
 
 if __name__ == "__main__":

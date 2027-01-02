@@ -1,5 +1,5 @@
 """Scoped workflow choices are separate from role overrides and model receipts."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 try:
     import fcntl
 except ImportError:
@@ -69,18 +69,30 @@ def _known_layer(layer):
 def _read_raw():
     """Return the stored bytes, or None without a file. An unsafe path always raises."""
     path = _path()
-    home = Path.home()
-    anchor = _anchor()
-    if (is_symlink_or_reparse_point(home) or is_symlink_or_reparse_point(anchor)
-            or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+    if is_windows():
+        anchor = _anchor()
+        if (is_symlink_or_reparse_point(Path.home()) or is_symlink_or_reparse_point(anchor)
+                or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+            raise ValueError("unsafe strategy path")
+        try:
+            return read_checked_bytes(
+                path,
+                anchor=anchor,
+                private_leaf=False,
+                allow_missing=True,
+                reject_untrusted_write=True,
+            )
+        except ValueError as exc:
+            raise ValueError("unsafe strategy path") from exc
+    if is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path):
         raise ValueError("unsafe strategy path")
     try:
         return read_checked_bytes(
             path,
-            anchor=anchor,
+            anchor=None,
             private_leaf=False,
             allow_missing=True,
-            reject_untrusted_write=is_windows(),
+            reject_untrusted_write=False,
         )
     except ValueError as exc:
         raise ValueError("unsafe strategy path") from exc
@@ -159,26 +171,24 @@ def locked_strategy(wait=None):
 
     wait: seconds until a held lock is reported as busy."""
     path = _path()
-    try:
-        anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
-        if is_windows():
-            ensure_private_dir(path.parent, create=True, anchor=anchor)
-            lock_ctx = open_checked_lock_file(
-                path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
-            )
-        else:
-            require(not is_symlink_or_reparse_point(path.parent), "unsafe strategy directory")
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            require(
-                not is_symlink_or_reparse_point(anchor) and not is_symlink_or_reparse_point(path.parent),
-                "unsafe strategy directory",
-            )
-            lock_ctx = open_checked_lock_file(
-                path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=False, create_dir=False
-            )
-    except ValueError as exc:
-        raise ValueError("unsafe strategy directory") from exc
-    with lock_ctx as lock:
+    with ExitStack() as stack:
+        try:
+            if is_windows():
+                anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
+                ensure_private_dir(path.parent, create=True, anchor=anchor)
+                lock_ctx = open_checked_lock_file(
+                    path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
+                )
+            else:
+                require(not is_symlink_or_reparse_point(path.parent), "unsafe strategy directory")
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                require(not is_symlink_or_reparse_point(path.parent), "unsafe strategy directory")
+                lock_ctx = open_checked_lock_file(
+                    path.with_suffix(".lock"), write=True, anchor=None, private_dir=False, create_dir=False
+                )
+            lock = stack.enter_context(lock_ctx)
+        except ValueError as exc:
+            raise ValueError("unsafe strategy directory") from exc
         if wait is None:
             acquire_file_lock(lock, exclusive=True, blocking=True)
         else:
@@ -312,8 +322,9 @@ def copy_scope_layer_if_absent(scope, src_key, dst_key):
         return False
     require(bool(KEY.fullmatch(src_key) and KEY.fullmatch(dst_key)), "invalid scope key")
     path = _path()
-    if (is_symlink_or_reparse_point(Path.home()) or is_symlink_or_reparse_point(_anchor())
-            or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+    if is_windows() and (is_symlink_or_reparse_point(Path.home()) or is_symlink_or_reparse_point(_anchor())):
+        raise ValueError("unsafe strategy path")
+    if is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path):
         raise ValueError("unsafe strategy path")
     if not path.exists():
         return False
