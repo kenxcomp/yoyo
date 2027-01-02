@@ -1,0 +1,16 @@
+{"file": ".trellis/tasks/01-02-windows-phase1a-os-primitives/prd.md", "reason": "Locked Decisions, Non-Goals, Remaining Assumptions, and Issue #70 acceptance criteria"}
+{"file": ".trellis/tasks/01-02-windows-phase1a-os-primitives/design.md", "reason": "Reviewed architecture, invariants I-1..I-104, Windows observe table, NTFS ACL/anchor rules, and CI target manifest"}
+{"file": "plugins/t3-workflow/communication/store.py", "reason": "Task flow record store adopting platform_compat private paths, locking, reparse-point checks, and atomic replace"}
+{"file": "plugins/t3-workflow/communication/group_store.py", "reason": "Project group store preserving LOCK_RANKS, single-path wrappers with anchor=None, immutable publication, and flock/LockFileEx"}
+{"file": "plugins/t3-workflow/communication/state.py", "reason": "Narrow UTF-8 Git path decoding fix for Windows non-ASCII profile and worktree paths"}
+{"file": "plugins/t3-workflow/policy/preferences.py", "reason": "Strategy preferences store adopting .config anchor bootstrap, protected creation, and cross-platform locking/atomic replace"}
+{"file": "plugins/t3-workflow/policy/process_identity.py", "reason": "System interface, single signal_group(..., on_delivery=None) seam, run-aware queries, and total Windows observe() state function"}
+{"file": "plugins/t3-workflow/policy/pause_fence.py", "reason": "Narrow unreadable-owner guard at line 47 preventing false ended-holder classification on Windows"}
+{"file": "plugins/t3-workflow/policy/run_watch.py", "reason": "BoundedFdWriter cross-platform broken-pipe classification preserving <= 500 line ceiling"}
+{"file": "plugins/t3-workflow/policy/stale_run.py", "reason": "Portable graceful/force signal intents, 3-state delivery escalation, and UTF-8 Git decoding in Gate"}
+{"file": "plugins/t3-workflow/policy/test_gate.py", "reason": "Run-aware Windows liveness, single gitCommonDir-anchored workflow-state reader across discover_context, executable normalization, and bounded execution"}
+{"file": "plugins/t3-workflow/policy/invocation_error.py", "reason": "Windows CREATE_SUSPENDED + Job Object launcher, PF-1 direct batch rejection, unified pre-join cleanup, and executable normalization"}
+{"file": "plugins/t3-workflow/policy/heavy_build.py", "reason": "Cross-platform executable basename normalization with deterministic Xcode classification"}
+{"file": "plugins/t3-workflow/scripts/install-skills.sh", "reason": "Explicit workflow resource manifest requiring every new platform_compat/*.py file"}
+{"file": "plugins/t3-workflow/tests/home_isolation.py", "reason": "Test HOME isolation requiring USERPROFILE and HOMEDRIVE/HOMEPATH redirection on Windows"}
+{"file": "plugins/t3-workflow/tests/test_observation_isolation.py", "reason": "ClassTable registration for every new or modified Python test class"}

@@ -1,0 +1,15 @@
+{"file": "plugins/t3-workflow/tests/test_flow.py", "reason": "POSIX task-store transaction, peek, Busy contention, and v1/v2 regression coverage"}
+{"file": "plugins/t3-workflow/tests/test_groups.py", "reason": "POSIX group-store LOCK_RANKS, immutable publication, digest conflict, and scan regression coverage"}
+{"file": "plugins/t3-workflow/tests/test_policy.py", "reason": "POSIX strategy preferences, inheritance, and updated lock-seam test coverage"}
+{"file": "plugins/t3-workflow/tests/test_cleanup_preferences_unit.py", "reason": "Preference cleanup and failed-replacement rollback coverage on Windows and POSIX"}
+{"file": "plugins/t3-workflow/tests/test_delivery_feedback_refusals.py", "reason": "Verify flow_store.time lock-wait test seam remains intact without 5s stalls"}
+{"file": "plugins/t3-workflow/tests/test_process_identity.py", "reason": "POSIX process ownership proof and signal_group regression coverage"}
+{"file": "plugins/t3-workflow/tests/test_stale_run_unit.py", "reason": "Lease rules, signal_group mock seam, portable force signal, and run_watch.py <= 500 line Structure guard"}
+{"file": "plugins/t3-workflow/tests/test_run_watchdog_unit.py", "reason": "Watchdog limits, recovery, EndOfRun signal_group mock seams, and relocated POSIX fcntl import"}
+{"file": "plugins/t3-workflow/tests/test_invocation_error.py", "reason": "POSIX managed launcher, pre-exec analyzer, and verify_legacy_evidence_file regression coverage"}
+{"file": "plugins/t3-workflow/tests/test_test_gate.py", "reason": "ClassifierTests Windows executable normalization and POSIX test-gate integration coverage"}
+{"file": "plugins/t3-workflow/tests/test_heavy_build_unit.py", "reason": "Deterministic Xcode and policy-pattern recognition coverage on Windows and POSIX"}
+{"file": "plugins/t3-workflow/tests/test_install.py", "reason": "Package completeness glob and isolated install/check/uninstall lifecycle verification"}
+{"file": "plugins/t3-workflow/tests/test_observation_isolation.py", "reason": "Static ClassTable and runtime HOME observation isolation verification"}
+{"file": "plugins/t3-workflow/references/workflow-state.schema.json", "reason": "Verify zero on-disk schema changes for activeRun/runnerStart/groupStart"}
+{"file": "plugins/t3-workflow/references/group-command.schema.json", "reason": "Verify unchanged commandId and immutable envelope contract"}
