@@ -134,11 +134,52 @@ _RUNNER_PROFILES = {
 }
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_ASSIGN_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _UNSAFE_ENV_SPLIT_RE = re.compile(r"[#\\$;|&\n\r`]")
 _MAX_ENV_SPLIT_EXPANSIONS = 4
-_WIN_DRIVE_OR_UNC_RE = re.compile(r"""(?:^|[\s"'=;|&(])(?:[A-Za-z]:\\|\\\\[^\s\\/"']+\\[^\s\\/"']+)""")
+_WIN_EXEC_PREFIX_RE = re.compile(r"""^(?:[A-Za-z]:\\|\\\\[^\s\\/"']+\\[^\s\\/"']+)""")
+
+
+def _leading_executable_slice(command):
+    """Return the command slice starting at the leading executable token (skipping leading whitespace and KEY=VAL)."""
+    n = len(command)
+    i = 0
+    while i < n:
+        while i < n and command[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            return ""
+        m = _ENV_ASSIGN_PREFIX_RE.match(command, i)
+        if not m:
+            break
+        j = m.end()
+        while j < n and command[j] not in " \t\r\n;&|":
+            ch = command[j]
+            if ch == "'":
+                end = command.find("'", j + 1)
+                if end == -1:
+                    return ""
+                j = end + 1
+            elif ch == '"':
+                j += 1
+                while j < n and command[j] != '"':
+                    if command[j] == "\\" and j + 1 < n:
+                        j += 2
+                    else:
+                        j += 1
+                if j >= n:
+                    return ""
+                j += 1
+            elif ch == "\\" and j + 1 < n:
+                j += 2
+            else:
+                j += 1
+        if j < n and command[j] not in " \t\r\n":
+            return ""
+        i = j
+    return command[i:]
 
 
 def resolve_command_dialect(command="", *, dialect=None):
@@ -149,18 +190,45 @@ def resolve_command_dialect(command="", *, dialect=None):
         raise ValueError(f"unknown command dialect: {dialect}")
     if is_windows():
         return "windows"
-    if isinstance(command, str) and "\\" in command and _WIN_DRIVE_OR_UNC_RE.search(command):
-        return "windows"
+    if isinstance(command, str) and "\\" in command:
+        lead = _leading_executable_slice(command)
+        if lead and lead[0] in ('"', "'"):
+            lead = lead[1:]
+        if lead and _WIN_EXEC_PREFIX_RE.match(lead):
+            return "windows"
     return "posix"
 
 
-def is_windows_closing_quote_backslash(text, backslash_idx):
-    """Return True when `\\"` at `backslash_idx` is a trailing Windows path backslash closing a double quote."""
-    return (
-        backslash_idx + 1 < len(text)
-        and text[backslash_idx + 1] == '"'
-        and (backslash_idx + 2 >= len(text) or text[backslash_idx + 2] in " \t\r\n;|&<>")
-    )
+def scan_windows_backslashes(text, index, *, in_double=False, allow_dir_trailing_bs=False):
+    """Apply Microsoft CommandLineToArgvW 2n/2n+1 backslash-before-quote rules (inside and outside double quotes).
+
+    Returns `(next_index, decoded_text, consumed_quote)`:
+    - Run of `bs` backslashes NOT followed by `"`: emits all `bs` backslashes literally.
+    - Run of `bs` backslashes immediately followed by `"`:
+      * When `in_double` and `allow_dir_trailing_bs` and `bs == 1` and the char after `"` is end/delimiter,
+        treat the single trailing `\\` before closing `"` in a `cd`/`pushd` directory operand as literal `\\`
+        leaving `"` to close the quote.
+      * Otherwise (standard CommandLineToArgvW, exact inverse of `subprocess.list2cmdline`), emit
+        `"\\\\" * (bs // 2)` plus `'"'` when `bs` is odd (consuming `"` without toggling `in_double`).
+    """
+    n = len(text)
+    end = index
+    while end < n and text[end] == "\\":
+        end += 1
+    bs = end - index
+    if end >= n or text[end] != '"':
+        return end, "\\" * bs, False
+    if (
+        in_double
+        and allow_dir_trailing_bs
+        and bs == 1
+        and (index + 2 >= n or text[index + 2] in " \t\r\n;|&")
+    ):
+        return index + 1, "\\", False
+    slashes = "\\" * (bs // 2)
+    if bs % 2 == 1:
+        return end + 1, slashes + '"', True
+    return end, slashes, False
 
 
 def split_shell_tokens(segment, *, dialect=None):
@@ -183,6 +251,12 @@ def split_shell_tokens(segment, *, dialect=None):
                 buf, has_tok = [], False
             i += 1
             continue
+        if ch == "\\":
+            nxt, decoded, _ = scan_windows_backslashes(segment, i, in_double=False, allow_dir_trailing_bs=False)
+            buf.append(decoded)
+            has_tok = True
+            i = nxt
+            continue
         if ch == "'":
             end = segment.find("'", i + 1)
             if end == -1:
@@ -192,17 +266,16 @@ def split_shell_tokens(segment, *, dialect=None):
             i = end + 1
             continue
         if ch == '"':
+            is_dir_operand = bool(tokens) and tokens[0].lower() in ("cd", "pushd")
             i += 1
             has_tok = True
             while i < n and segment[i] != '"':
-                if (
-                    segment[i] == "\\"
-                    and i + 1 < n
-                    and segment[i + 1] == '"'
-                    and not is_windows_closing_quote_backslash(segment, i)
-                ):
-                    buf.append('"')
-                    i += 2
+                if segment[i] == "\\":
+                    nxt, decoded, _ = scan_windows_backslashes(
+                        segment, i, in_double=True, allow_dir_trailing_bs=is_dir_operand
+                    )
+                    buf.append(decoded)
+                    i = nxt
                     continue
                 buf.append(segment[i])
                 i += 1

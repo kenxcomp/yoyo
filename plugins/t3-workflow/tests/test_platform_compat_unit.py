@@ -919,17 +919,20 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 self.assertEqual(spec_cmd["exec_argv"][0], argv[0])
 
         # Quoted trailing backslash with && splits cleanly into 2 segments and classifies as focused.
-        cd_cmd = r'cd "C:\repo\" && python -m pytest tests\test_a.py'
-        cd_segs = test_gate.split_shell_segments_with_ops(cd_cmd, dialect="windows")
-        self.assertEqual(len(cd_segs), 2)
-        self.assertEqual(cd_segs[0][0], r'cd "C:\repo\"')
-        self.assertEqual(cd_segs[0][3], "&&")
-        self.assertEqual(cd_segs[1][0], r"python -m pytest tests\test_a.py")
-        cd_cls = test_gate.classify_command(cd_cmd, str(self.tmp), policy, dialect="windows")
-        self.assertEqual((cd_cls["tier"], cd_cls["framework"]), ("focused", "pytest"))
-        self.assertEqual(invocation_error.detect_runner(command=cd_cmd, dialect="windows"), "pytest")
-        cd_spec = test_gate.parse_final_gate_invocation(cd_cmd, None, str(self.tmp), dialect="windows")
-        self.assertEqual(cd_spec["exec_argv"], ["python", "-m", "pytest", r"tests\test_a.py"])
+        for cd_cmd in (
+            r'cd "C:\repo\" && python -m pytest tests\test_a.py',
+            r'cd "C:\repo\\" && python -m pytest tests\test_a.py',
+        ):
+            with self.subTest(cd_cmd=cd_cmd):
+                cd_segs = test_gate.split_shell_segments_with_ops(cd_cmd, dialect="windows")
+                self.assertEqual(len(cd_segs), 2)
+                self.assertEqual(cd_segs[0][3], "&&")
+                self.assertEqual(cd_segs[1][0], r"python -m pytest tests\test_a.py")
+                cd_cls = test_gate.classify_command(cd_cmd, str(self.tmp), policy, dialect="windows")
+                self.assertEqual((cd_cls["tier"], cd_cls["framework"]), ("focused", "pytest"))
+                self.assertEqual(invocation_error.detect_runner(command=cd_cmd, dialect="windows"), "pytest")
+                cd_spec = test_gate.parse_final_gate_invocation(cd_cmd, None, str(self.tmp), dialect="windows")
+                self.assertEqual(cd_spec["exec_argv"], ["python", "-m", "pytest", r"tests\test_a.py"])
 
         # Internal escaped double quote remains escaped in Windows dialect.
         self.assertEqual(
@@ -940,6 +943,73 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
             test_gate._read_shell(r'python.exe -c "print(\"hi\")"', dialect="windows")[1],
             ["python.exe", "-c", 'print("hi")'],
         )
+
+        # C3: Microsoft CommandLineToArgvW (2n/2n+1) round-trip via subprocess.list2cmdline.
+        list2cmdline_cases = (
+            (["pytest", "-m", 'device(name="gpu")', r"tests\test_a.py"], "focused", "pytest"),
+            (["pytest", "-m", 'device(name=" gpu")', r"tests\test_a.py"], "focused", "pytest"),
+            (
+                [r"C:\工具[1]\Scripts\python.exe", "-m", "pytest", "-m", 'device(name=" gpu")', r"tests\unit"],
+                "task-full",
+                "pytest",
+            ),
+            (["cd", r"C:\repo\\"], "non-test", "wrapper"),
+            (["cd", r"C:\my repo\\"], "non-test", "wrapper"),
+        )
+        for argv, expected_tier, expected_runner in list2cmdline_cases:
+            cmd = subprocess.list2cmdline(argv)
+            with self.subTest(list2cmdline_argv=argv, cmd=cmd):
+                self.assertEqual(invocation_error.split_shell_tokens(cmd, dialect="windows"), argv)
+                self.assertEqual(test_gate._read_shell(cmd, dialect="windows")[1], argv)
+                cls_cmd = test_gate.classify_command(cmd, str(self.tmp), policy, dialect="windows")
+                self.assertEqual(cls_cmd["tier"], expected_tier)
+                self.assertEqual(invocation_error.detect_runner(command=cmd, dialect="windows"), expected_runner)
+                spec_cmd = test_gate.parse_final_gate_invocation(cmd, None, str(self.tmp), dialect="windows")
+                self.assertEqual(spec_cmd["exec_argv"], argv)
+
+        # C16: on POSIX (dialect=None), Windows paths in env assignments or arguments stay POSIX dialect;
+        # only an unambiguous leading Windows drive/UNC executable auto-selects Windows dialect.
+        with mock.patch.object(invocation_error, "is_windows", return_value=False):
+            posix_auto_cases = (
+                (
+                    r"ARTIFACT_DIR='C:\temp' pytest tests/test_a\.py",
+                    ["pytest", "tests/test_a.py"],
+                    {"ARTIFACT_DIR": r"C:\temp"},
+                ),
+                (
+                    r'ARTIFACT_DIR="C:\temp" pytest tests/test_用例\.py',
+                    ["pytest", "tests/test_用例.py"],
+                    {"ARTIFACT_DIR": r"C:\temp"},
+                ),
+                (
+                    r"pytest --root='C:\temp' tests/test_a\.py",
+                    ["pytest", "--root=C:\\temp", "tests/test_a.py"],
+                    {},
+                ),
+                (
+                    r'pytest -k "C:\foo" tests/test_a\.py',
+                    ["pytest", "-k", r"C:\foo", "tests/test_a.py"],
+                    {},
+                ),
+            )
+            for cmd, expected_exec_argv, expected_env in posix_auto_cases:
+                with self.subTest(c16_posix_cmd=cmd):
+                    self.assertEqual(invocation_error.resolve_command_dialect(cmd), "posix")
+                    self.assertEqual(invocation_error.split_shell_tokens(cmd), shlex.split(cmd, posix=True))
+                    spec = test_gate.parse_final_gate_invocation(cmd, None, str(self.tmp))
+                    self.assertEqual(spec["exec_argv"], expected_exec_argv)
+                    self.assertEqual(spec["exec_env"], expected_env)
+
+            win_auto_cases = (
+                r"C:\Python312\python.exe -m pytest tests/test_a.py",
+                r'"C:\Program Files\Python312\python.exe" -m pytest',
+                r'"\\server\share\python.exe" -m pytest',
+                r"FOO=1 C:\Python312\python.exe -m pytest",
+                r'"\\服务器\共享[1]\python.exe" -m pytest tests\test_a.py',
+            )
+            for cmd in win_auto_cases:
+                with self.subTest(c16_win_cmd=cmd):
+                    self.assertEqual(invocation_error.resolve_command_dialect(cmd), "windows")
 
         # Auto-detection preserves cross-platform drive/UNC commands and rejects invalid dialect names.
         unc_spec = test_gate.parse_final_gate_invocation(

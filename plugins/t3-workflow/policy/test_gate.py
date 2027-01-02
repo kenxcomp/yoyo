@@ -440,6 +440,7 @@ def _extract_command_substitutions(text, has_comments=False, *, dialect="posix")
     comments = _comments(text) if has_comments else {}
     n = len(text)
     i = 0
+    seg_start = 0
     in_single = False
     in_double = False
     while i < n:
@@ -450,15 +451,14 @@ def _extract_command_substitutions(text, has_comments=False, *, dialect="posix")
                     i += 2
                     continue
             else:
-                if (
-                    in_double
-                    and i + 1 < n
-                    and text[i + 1] == '"'
-                    and not invocation_error.is_windows_closing_quote_backslash(text, i)
-                ):
-                    i += 2
-                    continue
-                i += 1
+                allow_dir_bs = False
+                if in_double:
+                    seg_prefix = text[seg_start:i].lstrip().lower()
+                    allow_dir_bs = seg_prefix.startswith(("cd ", "cd\t", "pushd ", "pushd\t"))
+                nxt, _, _ = invocation_error.scan_windows_backslashes(
+                    text, i, in_double=in_double, allow_dir_trailing_bs=allow_dir_bs
+                )
+                i = nxt
                 continue
         if ch == "'" and not in_double:
             in_single = not in_single
@@ -466,6 +466,10 @@ def _extract_command_substitutions(text, has_comments=False, *, dialect="posix")
             continue
         if ch == '"' and not in_single:
             in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch in ";\n|&":
+            seg_start = i + 1
             i += 1
             continue
         end = i if in_single else _nested_end(text, i)
@@ -756,18 +760,15 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False, dialect=
                     i += 2
                     continue
             else:
-                if (
-                    in_double
-                    and i + 1 < n
-                    and command[i + 1] == '"'
-                    and not invocation_error.is_windows_closing_quote_backslash(command, i)
-                ):
-                    buf.append(ch)
-                    buf.append(command[i + 1])
-                    i += 2
-                    continue
-                buf.append(ch)
-                i += 1
+                allow_dir_bs = False
+                if in_double:
+                    buf_prefix = "".join(buf).strip().lower()
+                    allow_dir_bs = buf_prefix.startswith(("cd ", "cd\t", "pushd ", "pushd\t"))
+                nxt, _, _ = invocation_error.scan_windows_backslashes(
+                    command, i, in_double=in_double, allow_dir_trailing_bs=allow_dir_bs
+                )
+                buf.append(command[i:nxt])
+                i = nxt
                 continue
         end = i if in_single else _nested_end(command, i)
         end = comments.get(i, end)
@@ -946,21 +947,19 @@ _PIECE_RE = re.compile(r"""\\.|'[^']*'|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""
 _CONTINUATION_RE = re.compile(r"\\(?:\n|$)|(\\.)", re.DOTALL)
 
 
-def _double_quoted(text, index, *, dialect="posix"):
+def _double_quoted(text, index, *, dialect="posix", allow_dir_trailing_bs=False):
     """The index behind the string in double quotes at `index`, and its value. A nested part stays as it is written."""
     value, end = "", index + 1
     while end < len(text) and text[end] != '"':
         start, end = end, _nested_end(text, end)
         if end == start:
             if dialect == "windows":
-                if (
-                    text[start] == "\\"
-                    and start + 1 < len(text)
-                    and text[start + 1] == '"'
-                    and not invocation_error.is_windows_closing_quote_backslash(text, start)
-                ):
-                    value += '"'
-                    end = start + 2
+                if text[start] == "\\":
+                    nxt, decoded, _ = invocation_error.scan_windows_backslashes(
+                        text, start, in_double=True, allow_dir_trailing_bs=allow_dir_trailing_bs
+                    )
+                    value += decoded
+                    end = nxt
                     continue
                 value += text[start]
                 end = start + 1
@@ -1009,10 +1008,19 @@ def _read_shell(segment, *, dialect="posix"):
                 cut = 2 if piece[0] == "$" else 1
                 piece = piece[:cut] + _read_shell(piece[cut:-1], dialect=dialect)[0] + piece[-1]
         elif dialect == "windows" and segment[index] == "\\":
-            end = index + 1
-            piece = value = "\\"
+            end, value, _ = invocation_error.scan_windows_backslashes(
+                segment, index, in_double=False, allow_dir_trailing_bs=False
+            )
+            piece = segment[index:end]
         elif segment[index] == '"':
-            end, value = _double_quoted(segment, index, dialect=dialect)
+            is_dir_cmd = (
+                bool(words)
+                and (len(words) >= 2 or state == "blank")
+                and words[0].lower() in ("cd", "pushd")
+            )
+            end, value = _double_quoted(
+                segment, index, dialect=dialect, allow_dir_trailing_bs=is_dir_cmd
+            )
             piece = segment[index:end] if dialect == "windows" else _CONTINUATION_RE.sub(r"\1", segment[index:end])
         else:
             end = _PIECE_RE.match(segment, index).end()
