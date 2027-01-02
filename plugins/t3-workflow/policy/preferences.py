@@ -69,22 +69,19 @@ def _known_layer(layer):
 def _read_raw():
     """Return the stored bytes, or None without a file. An unsafe path always raises."""
     path = _path()
-    if is_windows():
-        home = Path.home()
-        anchor = _anchor()
-        if (is_symlink_or_reparse_point(home) or is_symlink_or_reparse_point(anchor)
-                or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
-            raise ValueError("unsafe strategy path")
-        try:
-            return read_checked_bytes(
-                path, anchor=anchor, private_leaf=False, allow_missing=True, reject_untrusted_write=True
-            )
-        except ValueError as exc:
-            raise ValueError("unsafe strategy path") from exc
-    require(not is_symlink_or_reparse_point(path.parent) and not is_symlink_or_reparse_point(path),
-            "unsafe strategy path")
+    home = Path.home()
+    anchor = _anchor()
+    if (is_symlink_or_reparse_point(home) or is_symlink_or_reparse_point(anchor)
+            or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+        raise ValueError("unsafe strategy path")
     try:
-        return read_checked_bytes(path, anchor=None, private_leaf=False, allow_missing=True)
+        return read_checked_bytes(
+            path,
+            anchor=anchor,
+            private_leaf=False,
+            allow_missing=True,
+            reject_untrusted_write=is_windows(),
+        )
     except ValueError as exc:
         raise ValueError("unsafe strategy path") from exc
 
@@ -162,21 +159,25 @@ def locked_strategy(wait=None):
 
     wait: seconds until a held lock is reported as busy."""
     path = _path()
-    if is_windows():
-        try:
-            anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
+    try:
+        anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
+        if is_windows():
             ensure_private_dir(path.parent, create=True, anchor=anchor)
-        except ValueError as exc:
-            raise ValueError("unsafe strategy directory") from exc
-        lock_ctx = open_checked_lock_file(
-            path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
-        )
-    else:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        require(not is_symlink_or_reparse_point(path.parent), "unsafe strategy directory")
-        lock_ctx = open_checked_lock_file(
-            path.with_suffix(".lock"), write=True, anchor=None, private_dir=False, create_dir=False
-        )
+            lock_ctx = open_checked_lock_file(
+                path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
+            )
+        else:
+            require(not is_symlink_or_reparse_point(path.parent), "unsafe strategy directory")
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            require(
+                not is_symlink_or_reparse_point(anchor) and not is_symlink_or_reparse_point(path.parent),
+                "unsafe strategy directory",
+            )
+            lock_ctx = open_checked_lock_file(
+                path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=False, create_dir=False
+            )
+    except ValueError as exc:
+        raise ValueError("unsafe strategy directory") from exc
     with lock_ctx as lock:
         if wait is None:
             acquire_file_lock(lock, exclusive=True, blocking=True)
@@ -311,43 +312,30 @@ def copy_scope_layer_if_absent(scope, src_key, dst_key):
         return False
     require(bool(KEY.fullmatch(src_key) and KEY.fullmatch(dst_key)), "invalid scope key")
     path = _path()
-    if is_windows():
-        if (is_symlink_or_reparse_point(Path.home()) or is_symlink_or_reparse_point(_anchor())
-                or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
-            raise ValueError("unsafe strategy path")
-        if not path.exists():
-            return False
-        try:
-            anchor = ensure_anchor_dir(_anchor(), parent_must_not_be_reparse=True)
-            ensure_private_dir(path.parent, create=False, anchor=anchor)
-        except ValueError as exc:
+    if (is_symlink_or_reparse_point(Path.home()) or is_symlink_or_reparse_point(_anchor())
+            or is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path)):
+        raise ValueError("unsafe strategy path")
+    if not path.exists():
+        return False
+    try:
+        with locked_strategy() as locked_path:
+            raw = _read_raw()
+            if raw is None:
+                return False
+            try:
+                data = _parse(raw)
+                encode(data).encode()  # Some decodable values, such as a lone surrogate, cannot be written back.
+            except (ValueError, RecursionError):
+                return False
+            if dst_key in data[scope]:
+                return False
+            src_layer = data[scope].get(src_key)
+            if not src_layer:
+                return False
+            data[scope][dst_key] = dict(src_layer)
+            _write_atomic(locked_path, data)
+            return True
+    except ValueError as exc:
+        if "unsafe strategy directory" in str(exc):
             raise ValueError("unsafe strategy path") from exc
-        lock_ctx = open_checked_lock_file(
-            path.with_suffix(".lock"), write=True, anchor=anchor, private_dir=True, create_dir=False
-        )
-    else:
-        if is_symlink_or_reparse_point(path.parent) or is_symlink_or_reparse_point(path):
-            raise ValueError("unsafe strategy path")
-        if not path.exists():
-            return False
-        lock_ctx = open_checked_lock_file(
-            path.with_suffix(".lock"), write=True, anchor=None, private_dir=False, create_dir=False
-        )
-    with lock_ctx as lock:
-        acquire_file_lock(lock, exclusive=True, blocking=True)
-        raw = _read_raw()
-        if raw is None:
-            return False
-        try:
-            data = _parse(raw)
-            encode(data).encode()  # Some decodable values, such as a lone surrogate, cannot be written back.
-        except (ValueError, RecursionError):
-            return False
-        if dst_key in data[scope]:
-            return False
-        src_layer = data[scope].get(src_key)
-        if not src_layer:
-            return False
-        data[scope][dst_key] = dict(src_layer)
-        _write_atomic(path, data)
-        return True
+        raise

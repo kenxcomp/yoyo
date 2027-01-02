@@ -96,8 +96,8 @@ def evaluate_windows_observation(facts):
         # Priority 5
         return ("unknown", False, True, True, "the runner is alive and its Windows job object is empty")
 
-    # Priorities 6, 7: Same-session ERROR_FILE_NOT_FOUND
-    if facts.same_session and facts.job_lookup == "not_found":
+    # Priorities 6, 7: Same-session ERROR_FILE_NOT_FOUND (caller/ancestors excluded)
+    if facts.same_session and facts.job_lookup == "not_found" and not facts.caller_overlap:
         reused = "reused" in (runner, leader)
         if runner in ("gone", "reused") and leader in ("gone", "reused"):
             # Priority 6
@@ -116,7 +116,7 @@ def evaluate_windows_observation(facts):
         reason = "access denied opening the Windows job object"
     elif facts.job_lookup == "open" and not facts.job_owner_ok:
         reason = "the Windows job object owner could not be verified"
-    elif facts.job_lookup == "open" and facts.caller_overlap:
+    elif facts.caller_overlap:
         reason = "the Windows job object overlaps this process or its ancestors"
     elif not facts.same_session and facts.job_lookup == "not_found":
         reason = "the Windows job object belongs to another Windows session and cannot be verified"
@@ -186,6 +186,21 @@ def _check_candidate_file(candidate_str):
     return "missing"
 
 
+def _actual_entry_path(parent_dir, filename):
+    """Return `parent_dir / actual_name` preserving on-disk casing on case-insensitive filesystems."""
+    try:
+        entries = os.listdir(parent_dir)
+    except OSError:
+        return str(Path(parent_dir) / filename)
+    if filename in entries:
+        return str(Path(parent_dir) / filename)
+    target_lower = filename.lower()
+    for entry in entries:
+        if entry.lower() == target_lower:
+            return str(Path(parent_dir) / entry)
+    return str(Path(parent_dir) / filename)
+
+
 def resolve_windows_executable(exec_argv, *, cwd, env):
     """Resolve a native Windows executable path enforcing PF-1 (reject `.cmd`/`.bat` explicit or PATHEXT-resolved).
 
@@ -215,13 +230,14 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
         saw_dir = False
         probes = [cand]
         for e in pathext:
-            for suffix in dict.fromkeys((e.lower(), e)):
+            for suffix in dict.fromkeys((e, e.lower())):
                 probes.append(cand + suffix)
         for probe in probes:
             kind = _check_candidate_file(probe)
             if kind == "file":
                 _reject_batch_target(probe)
-                return probe
+                probe_path = Path(probe)
+                return _actual_entry_path(probe_path.parent, probe_path.name)
             if kind == "dir":
                 saw_dir = True
         if saw_dir:
@@ -234,7 +250,7 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
     pathext_lower = {e.lower() for e in pathext}
     pathext_variants = []
     for e in pathext:
-        for suffix in dict.fromkeys((e.lower(), e)):
+        for suffix in dict.fromkeys((e, e.lower())):
             if suffix not in pathext_variants:
                 pathext_variants.append(suffix)
     if ext and ext_lower in pathext_lower:
@@ -255,7 +271,7 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
             kind = _check_candidate_file(probe)
             if kind == "file":
                 _reject_batch_target(probe)
-                return probe
+                return _actual_entry_path(base_dir, name)
             if kind == "dir":
                 saw_dir = True
 

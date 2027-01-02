@@ -300,7 +300,7 @@ class WindowsObserveTableUnitTests(PlatformCompatUnitBase):
                     self.assertEqual((status, reused, group_ended, is_pending), ("proven-gone", runner_state == "reused", True, False))
                 else:
                     self.assertEqual((status, reused, group_ended, is_pending), ("unknown", False, True, True))
-            elif same_session and job_lookup == "not_found":
+            elif same_session and job_lookup == "not_found" and not caller_overlap:
                 exp_reused = "reused" in (runner_state, leader_state)
                 if runner_state in ("gone", "reused") and leader_state in ("gone", "reused"):
                     self.assertEqual((status, reused, group_ended, is_pending), ("proven-gone", exp_reused, True, False))
@@ -352,11 +352,14 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
         cwd_decoy.write_bytes(b"MZ")
         rel_exe = rel_dir / "reltool.exe"
         rel_exe.write_bytes(b"MZ")
+        upper_exe = bin_dir / "uppertool.EXE"
+        upper_exe.write_bytes(b"MZ")
 
         env = {"PATH": f"{bin_dir};relbin", "PATHEXT": ".EXE;.CMD;.BAT"}
 
-        # Native executable resolved via PATH + PATHEXT.
+        # Native executable resolved via PATH + PATHEXT (preserving on-disk casing).
         self.assertEqual(resolve_windows_executable(["tool"], cwd=self.tmp, env=env), str(exe_file))
+        self.assertEqual(resolve_windows_executable(["uppertool"], cwd=self.tmp, env=env), str(upper_exe))
         # Relative PATH entry resolved against cwd.
         self.assertEqual(resolve_windows_executable(["reltool"], cwd=self.tmp, env=env), str(rel_exe))
         # Explicit relative path resolved against cwd.

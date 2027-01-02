@@ -2293,9 +2293,20 @@ _ALLOWED_WORKFLOW_STATE_PATHS = ("t3-workflow-state.json", "worktrees/*/t3-workf
 def _git_info(path):
     try:
         top = Path(git(path, "rev-parse", "--show-toplevel")).resolve(strict=True)
-        gdir_raw = git(top, "rev-parse", "--git-dir")
-        raw_path = Path(gdir_raw)
-        gdir_unres = raw_path if raw_path.is_absolute() else (top / raw_path)
+        dot_git = top / ".git"
+        if is_symlink_or_reparse_point(dot_git):
+            return None
+        if dot_git.is_file():
+            lines = dot_git.read_text(encoding="utf-8").splitlines()
+            if not lines or not lines[0].startswith("gitdir:"):
+                return None
+            raw_gitdir = lines[0][len("gitdir:"):].strip()
+            if not raw_gitdir:
+                return None
+            raw_path = Path(raw_gitdir)
+        else:
+            raw_path = Path(git(top, "rev-parse", "--git-dir"))
+        gdir_unres = raw_path if raw_path.is_absolute() else Path(os.path.normpath(os.path.join(str(top), str(raw_path))))
         gdir = gdir_unres.resolve(strict=True)
         cdir = common(top)
         head = git(top, "rev-parse", "--verify", "HEAD")
@@ -2329,6 +2340,7 @@ def _reanchor_state_path(common_dir, raw_path):
             if parent.resolve(strict=False) == common_dir:
                 return common_dir / "t3-workflow-state.json"
             if (not is_symlink_or_reparse_point(common_dir / "worktrees")
+                    and not is_symlink_or_reparse_point(parent.parent)
                     and parent.parent.resolve(strict=False) == (common_dir / "worktrees")):
                 return common_dir / "worktrees" / parent.name / "t3-workflow-state.json"
         except OSError:
