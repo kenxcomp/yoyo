@@ -138,7 +138,8 @@ _LEADING_CD_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*"
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 _UNSAFE_ENV_SPLIT_RE = re.compile(r"[#\\$;|&\n\r`]")
 _MAX_ENV_SPLIT_EXPANSIONS = 4
-_WIN_PATH_SEG = r"[A-Za-z0-9._@%+-]+"
+_WIN_PATH_CHAR = r"[^\s\"'`\\/:*?<>|;&()$#{}\[\]!=]"
+_WIN_PATH_SEG = rf"{_WIN_PATH_CHAR}+"
 # Native Windows path patterns preserved verbatim outside quotes (drive, UNC, ./.. relative,
 # 3+ segment relative, or 2-segment relative with file extension) without disturbing POSIX escapes.
 _WIN_PATH_BODY = (
@@ -146,12 +147,12 @@ _WIN_PATH_BODY = (
     rf"|\\\\{_WIN_PATH_SEG}\\{_WIN_PATH_SEG}(?:\\{_WIN_PATH_SEG})*\\?"
     rf"|\.\.?\\(?:{_WIN_PATH_SEG}\\)*{_WIN_PATH_SEG}?"
     rf"|{_WIN_PATH_SEG}\\{_WIN_PATH_SEG}(?:\\{_WIN_PATH_SEG})+"
-    rf"|{_WIN_PATH_SEG}\\[A-Za-z0-9._@%+-]*\.[A-Za-z0-9_+-]+)"
+    rf"|{_WIN_PATH_SEG}\\{_WIN_PATH_CHAR}*\.[A-Za-z0-9_+-]+)"
 )
 _WIN_PATH_TOKEN_RE = re.compile(
     rf"(?:(?:--?[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_]*)=)?{_WIN_PATH_BODY}(?=$|[ \t\r\n;|&<>():])"
 )
-_WIN_UNC_DQ_RE = re.compile(rf"\\\\{_WIN_PATH_SEG}\\{_WIN_PATH_SEG}")
+_WIN_UNC_DQ_RE = re.compile(r"\\\\[^\s\"'`\\/:*?<>|]+\\[^\s\"'`\\/:*?<>|][^\r\n\t\"'`\\/:*?<>|]*")
 
 
 def split_shell_tokens(segment):

@@ -106,8 +106,8 @@ def _atomic_replace_with_retry(
     delay = 0.01
     dst_path = Path(dst)
 
-    while True:
-        with (pin_dir() if pin_dir is not None else nullcontext()):
+    with (pin_dir() if pin_dir is not None else nullcontext()):
+        while True:
             if verify_dir is not None:
                 verify_dir()
             if is_symlink_or_reparse_point(dst_path):
@@ -122,8 +122,8 @@ def _atomic_replace_with_retry(
                 if remaining <= 0:
                     raise
                 wait = min(delay * max(0.1, float(_jitter())), remaining)
-        _sleep(wait)
-        delay = min(delay * 2.0, 0.2)
+            _sleep(wait)
+            delay = min(delay * 2.0, 0.2)
 
 
 def atomic_replace(
@@ -137,19 +137,20 @@ def atomic_replace(
     monotonic=None,
     sleep=None,
     replace_fn=None,
+    _already_pinned=False,
 ):
     """Atomically replace `dst` with `src` (closed before calling).
 
-    POSIX executes one `os.replace` (or `replace_fn`). Windows pins `dst.parent` across each
-    attempt and retries transient `PermissionError` / `WinError 5` / `WinError 32` with jittered
-    exponential backoff capped at `min(1.0, timeout)`.
+    POSIX executes one `os.replace` (or `replace_fn`). Windows pins `dst.parent` continuously
+    across all retry attempts and backoff intervals, retrying transient `PermissionError` /
+    `WinError 5` / `WinError 32` with jittered exponential backoff capped at `min(1.0, timeout)`.
     """
     _replace = replace_fn or os.replace
     if not is_windows():
         _replace(src, dst)
         return
     pin_dir = None
-    if verify_dir is None and (hasattr(ctypes, "WinDLL") or replace_fn in (None, os.replace)):
+    if not _already_pinned and verify_dir is None and (hasattr(ctypes, "WinDLL") or replace_fn in (None, os.replace)):
         from . import _win32_security
         dst_parent = Path(dst).parent
         req_priv = (anchor is not None) if private is None else bool(private)
@@ -168,11 +169,13 @@ def atomic_replace(
     )
 
 
-def _write_sibling_temp(directory, data, *, mode=0o600, private=True, anchor=None):
+def _write_sibling_temp(directory, data, *, mode=0o600, private=True, anchor=None, _already_pinned=False):
     """Write `data` to a closed, fsynced sibling temp file and return its `Path`."""
     if is_windows() and private:
         from . import _win32_security
-        tmp_path, handle = _win32_security.win32_create_private_temp_file(directory, anchor=anchor)
+        tmp_path, handle = _win32_security.win32_create_private_temp_file(
+            directory, anchor=anchor, _already_pinned=_already_pinned
+        )
         try:
             with handle:
                 handle.write(data)
@@ -218,20 +221,32 @@ def atomic_write_bytes(
     if is_symlink_or_reparse_point(dst):
         raise ValueError(f"unsafe target: {dst.name}")
     payload = bytes(data)
-    tmp_path = _write_sibling_temp(dst.parent, payload, mode=mode, private=private, anchor=anchor)
-    try:
-        atomic_replace(
-            tmp_path,
-            dst,
-            anchor=anchor if private else None,
-            private=private,
-            timeout=timeout,
-            monotonic=monotonic,
-            sleep=sleep,
-            replace_fn=replace_fn,
+    should_pin = is_windows() and (hasattr(ctypes, "WinDLL") or replace_fn in (None, os.replace))
+    if should_pin:
+        from . import _win32_security
+        pin_ctx = _win32_security.win32_pin_directory(
+            dst.parent, anchor=anchor if private else None, require_leaf_private=bool(private)
         )
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    else:
+        pin_ctx = nullcontext()
+    with pin_ctx:
+        tmp_path = _write_sibling_temp(
+            dst.parent, payload, mode=mode, private=private, anchor=anchor, _already_pinned=should_pin
+        )
+        try:
+            atomic_replace(
+                tmp_path,
+                dst,
+                anchor=anchor if private else None,
+                private=private,
+                timeout=timeout,
+                monotonic=monotonic,
+                sleep=sleep,
+                replace_fn=replace_fn,
+                _already_pinned=should_pin,
+            )
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _win32_move_no_replace(src, dst):
@@ -254,13 +269,20 @@ def publish_immutable_bytes(path, data, *, anchor=None):
     dst = Path(path)
     if is_symlink_or_reparse_point(dst):
         raise ValueError(f"unsafe symlink target: {dst.name}")
-    tmp_path = _write_sibling_temp(dst.parent, bytes(data), mode=0o600, private=True, anchor=anchor)
-    try:
+    payload = bytes(data)
+    win = is_windows()
+    if win:
+        from . import _win32_security
+        pin_ctx = _win32_security.win32_pin_directory(dst.parent, anchor=anchor, require_leaf_private=True)
+    else:
         pin_ctx = nullcontext()
-        if is_windows():
-            from . import _win32_security
-            pin_ctx = _win32_security.win32_pin_directory(dst.parent, anchor=anchor, require_leaf_private=True)
-        with pin_ctx:
+    with pin_ctx:
+        if is_symlink_or_reparse_point(dst):
+            raise ValueError(f"unsafe symlink target: {dst.name}")
+        tmp_path = _write_sibling_temp(
+            dst.parent, payload, mode=0o600, private=True, anchor=anchor, _already_pinned=win
+        )
+        try:
             try:
                 os.link(tmp_path, dst)
                 return True
@@ -271,8 +293,8 @@ def publish_immutable_bytes(path, data, *, anchor=None):
                     getattr(exc, "errno", None) in _WIN_UNSUPPORTED_LINK_ERRNOS
                     or getattr(exc, "winerror", None) in _WIN_UNSUPPORTED_LINK_WINERRORS
                 )
-                if is_windows() and unsupported:
+                if win and unsupported:
                     return _win32_move_no_replace(tmp_path, dst)
                 raise
-    finally:
-        tmp_path.unlink(missing_ok=True)
+        finally:
+            tmp_path.unlink(missing_ok=True)

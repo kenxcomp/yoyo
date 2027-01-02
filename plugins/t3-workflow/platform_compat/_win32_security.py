@@ -1,5 +1,5 @@
 """Native Win32 ctypes NTFS ACL, SID, reparse-point, and pinned handle-walk helpers (Windows backend)."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 import os
@@ -471,11 +471,12 @@ def win32_open_checked_lock_file(path, *, write=True, anchor=None, private_dir=T
             yield fobj
 
 
-def win32_create_private_temp_file(directory, *, anchor=None, prefix=".tmp-"):
+def win32_create_private_temp_file(directory, *, anchor=None, prefix=".tmp-", _already_pinned=False):
     """Create a sibling temp file with explicit protected NTFS DACL and return `(Path, open_binary_file)`."""
     k32, _ = _dlls()
     d = Path(directory)
-    with _pin_directory_chain(d, anchor=anchor, create=False, require_leaf_private=False):
+    pin_ctx = nullcontext() if _already_pinned else _pin_directory_chain(d, anchor=anchor, create=False, require_leaf_private=False)
+    with pin_ctx:
         with build_private_security_attributes(inherit=False) as (sa, _sd, _acl):
             for _ in range(32):
                 cand = d / f"{prefix}{secrets.token_hex(8)}.tmp"

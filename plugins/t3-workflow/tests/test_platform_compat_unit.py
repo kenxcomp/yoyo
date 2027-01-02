@@ -783,9 +783,45 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 [r"\\server\share\python.exe", "-m", "pytest", "tests/test_a.py"],
                 "focused", "pytest",
             ),
+            (
+                r"C:\测试\工具\python.exe -m pytest tests/test_a.py",
+                [r"C:\测试\工具\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r".\测试\Scripts\python.exe -m pytest tests/test_a.py",
+                [r".\测试\Scripts\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"测试\pytest.exe tests/test_a.py",
+                [r"测试\pytest.exe", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"测试\工具\python.exe -m pytest tests/test_a.py",
+                [r"测试\工具\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r'"\\服务器\共享\python.exe" -m pytest tests/test_a.py',
+                [r"\\服务器\共享\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r'"\\服务器\共享 目录\python.exe" -m pytest tests/test_a.py',
+                [r"\\服务器\共享 目录\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"\\服务器\共享\python.exe -m pytest tests/test_a.py",
+                [r"\\服务器\共享\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
         ]
         for cmd, argv, expected_tier, expected_runner in cases:
             with self.subTest(cmd=cmd):
+                self.assertEqual(invocation_error.split_shell_tokens(cmd), argv)
                 cls_cmd = test_gate.classify_command(cmd, str(self.tmp), policy)
                 cls_argv = test_gate.classify_segment(cmd, argv, policy)
                 self.assertEqual(cls_cmd["tier"], expected_tier)
@@ -797,6 +833,16 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 spec_argv = test_gate.parse_final_gate_invocation(None, argv, str(self.tmp))
                 self.assertEqual(spec_cmd["argv"], spec_argv["argv"])
                 self.assertEqual(spec_cmd["exec_argv"], spec_argv["exec_argv"])
+                self.assertEqual(spec_cmd["exec_argv"][0], argv[0])
+        # Explicit leading double-backslash check for quoted localized UNC shares.
+        unc_spec = test_gate.parse_final_gate_invocation(
+            r'"\\服务器\共享\python.exe" -m pytest tests/test_a.py', None, str(self.tmp)
+        )
+        self.assertEqual(unc_spec["exec_argv"][0], r"\\服务器\共享\python.exe")
+        unc_space_spec = test_gate.parse_final_gate_invocation(
+            r'"\\服务器\共享 目录\python.exe" -m pytest tests/test_a.py', None, str(self.tmp)
+        )
+        self.assertEqual(unc_space_spec["exec_argv"][0], r"\\服务器\共享 目录\python.exe")
 
         # POSIX escapes remain intact.
         self.assertEqual(test_gate._safe_split_tokens(r"echo a\ b a\;b"), ["echo", "a b", "a;b"])
@@ -933,6 +979,180 @@ class Win32BackendContractUnitTests(PlatformCompatUnitBase):
         self.assertEqual(attempts[0], 2)
         self.assertIs(fobj, dummy_file)
         self.assertEqual(cand.parent, self.tmp)
+
+        # C8: win32_create_private_temp_file skips _pin_directory_chain when _already_pinned=True.
+        k32_pinned = mock.MagicMock()
+        k32_pinned.CreateFileW.return_value = 505
+        with mock.patch.object(_win32_security, "_dlls", return_value=(k32_pinned, mock.MagicMock())), \
+                mock.patch.object(_win32_security, "_pin_directory_chain", side_effect=AssertionError("must not re-pin")), \
+                mock.patch.object(_win32_security, "build_private_security_attributes", side_effect=fake_sa), \
+                mock.patch.object(_win32_security, "_handle_to_file_obj", return_value=dummy_file):
+            cand_pinned, fobj_pinned = _win32_security.win32_create_private_temp_file(self.tmp, _already_pinned=True)
+        self.assertIs(fobj_pinned, dummy_file)
+        self.assertEqual(cand_pinned.parent, self.tmp)
+
+    def test_win32_continuous_single_pin_across_staging_retry_publication_and_cleanup(self):
+        # C8 regression prevention: atomic_write_bytes (retry->success and exhaustion->cleanup),
+        # atomic_replace (across retry backoff), and publish_immutable_bytes (create, duplicate, error)
+        # must enter win32_pin_directory exactly once and hold it continuously through cleanup.
+        real_replace = os.replace
+        real_link = os.link
+        real_unlink = Path.unlink
+
+        def make_harness():
+            state = {"enter_count": 0, "active": False, "events": [], "staged": set(), "pin_args": []}
+
+            @contextmanager
+            def fake_pin(dir_path, *, anchor=None, require_leaf_private=False):
+                self.assertFalse(state["active"], "nested win32_pin_directory enter detected")
+                state["enter_count"] += 1
+                state["active"] = True
+                state["pin_args"].append((dir_path, anchor, require_leaf_private))
+                state["events"].append("pin_enter")
+                try:
+                    yield 901
+                finally:
+                    state["active"] = False
+                    state["events"].append("pin_exit")
+
+            def fake_create_temp(directory, *, anchor=None, prefix=".tmp-", _already_pinned=False):
+                self.assertTrue(_already_pinned, "caller must hold pin before staging temp file")
+                self.assertTrue(state["active"], "pin must be active during staging")
+                state["events"].append("stage")
+                fd, name = tempfile.mkstemp(dir=directory, prefix=prefix)
+                tmp_path = Path(name)
+                state["staged"].add(tmp_path)
+                return tmp_path, os.fdopen(fd, "wb")
+
+            def tracking_unlink(path_self, missing_ok=False):
+                if path_self in state["staged"]:
+                    self.assertTrue(state["active"], "pin must stay active during temp cleanup")
+                    state["events"].append("unlink")
+                return real_unlink(path_self, missing_ok=missing_ok)
+
+            return state, fake_pin, fake_create_temp, tracking_unlink
+
+        # 1) atomic_write_bytes: transient retry -> backoff sleep -> success -> cleanup under ONE pin.
+        dst = self.tmp / "continuous-ok.json"
+        dst.write_bytes(b"v1")
+        state, fake_pin, fake_create_temp, tracking_unlink = make_harness()
+        now = [0.0]
+        attempts = [0]
+
+        def fake_sleep(dt):
+            self.assertTrue(state["active"], "pin must remain held across retry backoff sleep")
+            state["events"].append("sleep")
+            now[0] += dt
+
+        def transient_replace(s, d):
+            self.assertTrue(state["active"], "pin must remain held across every replace attempt")
+            state["events"].append("replace")
+            attempts[0] += 1
+            if attempts[0] == 1:
+                err = PermissionError("sharing violation")
+                err.winerror = 32
+                raise err
+            return real_replace(s, d)
+
+        with mock.patch.object(locks, "is_windows", return_value=True), \
+                mock.patch.object(locks, "is_symlink_or_reparse_point", return_value=False), \
+                mock.patch.object(_win32_security, "win32_pin_directory", side_effect=fake_pin), \
+                mock.patch.object(_win32_security, "win32_create_private_temp_file", side_effect=fake_create_temp), \
+                mock.patch.object(os, "replace", side_effect=transient_replace), \
+                mock.patch.object(Path, "unlink", new=tracking_unlink):
+            locks.atomic_write_bytes(
+                dst, b"v2", anchor=self.tmp, timeout=0.5, monotonic=lambda: now[0], sleep=fake_sleep
+            )
+        self.assertEqual(state["enter_count"], 1)
+        self.assertFalse(state["active"])
+        self.assertEqual(dst.read_bytes(), b"v2")
+        self.assertEqual(state["events"], ["pin_enter", "stage", "replace", "sleep", "replace", "unlink", "pin_exit"])
+
+        # 2) atomic_write_bytes: retry exhaustion -> failure cleanup unlinks staged temp under SAME single pin.
+        dst_fail = self.tmp / "continuous-fail.json"
+        dst_fail.write_bytes(b"stable")
+        state, fake_pin, fake_create_temp, tracking_unlink = make_harness()
+        now[0] = 0.0
+
+        def always_fail_replace(s, d):
+            self.assertTrue(state["active"], "pin must remain held across failing replace attempts")
+            state["events"].append("replace")
+            err = PermissionError("persistent lock")
+            err.winerror = 32
+            raise err
+
+        with mock.patch.object(locks, "is_windows", return_value=True), \
+                mock.patch.object(locks, "is_symlink_or_reparse_point", return_value=False), \
+                mock.patch.object(_win32_security, "win32_pin_directory", side_effect=fake_pin), \
+                mock.patch.object(_win32_security, "win32_create_private_temp_file", side_effect=fake_create_temp), \
+                mock.patch.object(os, "replace", side_effect=always_fail_replace), \
+                mock.patch.object(Path, "unlink", new=tracking_unlink):
+            with self.assertRaises(PermissionError):
+                locks.atomic_write_bytes(
+                    dst_fail, b"failed", anchor=self.tmp, timeout=0.05, monotonic=lambda: now[0], sleep=fake_sleep
+                )
+        self.assertEqual(state["enter_count"], 1)
+        self.assertFalse(state["active"])
+        self.assertEqual(dst_fail.read_bytes(), b"stable")
+        self.assertEqual(len(state["staged"]), 1)
+        self.assertFalse(next(iter(state["staged"])).exists())
+        self.assertEqual(state["events"][:3], ["pin_enter", "stage", "replace"])
+        self.assertIn("sleep", state["events"])
+        self.assertEqual(state["events"][-2:], ["unlink", "pin_exit"])
+
+        # 3) atomic_replace direct: single continuous pin across retry backoff sleep.
+        src_rep = self.tmp / "direct-src.tmp"
+        dst_rep = self.tmp / "direct-dst.json"
+        src_rep.write_bytes(b"next")
+        dst_rep.write_bytes(b"prev")
+        state, fake_pin, _, _ = make_harness()
+        now[0] = 0.0
+        attempts[0] = 0
+        with mock.patch.object(locks, "is_windows", return_value=True), \
+                mock.patch.object(locks, "is_symlink_or_reparse_point", return_value=False), \
+                mock.patch.object(_win32_security, "win32_pin_directory", side_effect=fake_pin), \
+                mock.patch.object(os, "replace", side_effect=transient_replace):
+            locks.atomic_replace(
+                src_rep, dst_rep, anchor=self.tmp, timeout=0.5, monotonic=lambda: now[0], sleep=fake_sleep
+            )
+        self.assertEqual(state["enter_count"], 1)
+        self.assertFalse(state["active"])
+        self.assertEqual(dst_rep.read_bytes(), b"next")
+        self.assertEqual(state["events"], ["pin_enter", "replace", "sleep", "replace", "pin_exit"])
+
+        # 4) publish_immutable_bytes: create, duplicate (FileExistsError), and failure cleanup under ONE pin.
+        imm = self.tmp / "continuous-imm.json"
+        for label, link_mode, expected_res in (
+            ("create", "real", True),
+            ("duplicate", "real", False),
+            ("error", "enospc", "raises"),
+        ):
+            with self.subTest(publish_case=label):
+                state, fake_pin, fake_create_temp, tracking_unlink = make_harness()
+
+                def tracking_link(s, d):
+                    self.assertTrue(state["active"], "pin must remain held during os.link")
+                    state["events"].append("link")
+                    if link_mode == "enospc":
+                        raise OSError(errno.ENOSPC, "no space left")
+                    return real_link(s, d)
+
+                with mock.patch.object(locks, "is_windows", return_value=True), \
+                        mock.patch.object(locks, "is_symlink_or_reparse_point", return_value=False), \
+                        mock.patch.object(_win32_security, "win32_pin_directory", side_effect=fake_pin), \
+                        mock.patch.object(_win32_security, "win32_create_private_temp_file", side_effect=fake_create_temp), \
+                        mock.patch.object(os, "link", side_effect=tracking_link), \
+                        mock.patch.object(Path, "unlink", new=tracking_unlink):
+                    if expected_res == "raises":
+                        with self.assertRaises(OSError):
+                            locks.publish_immutable_bytes(imm, b"imm-err", anchor=self.tmp)
+                    else:
+                        self.assertEqual(locks.publish_immutable_bytes(imm, b"imm-v1", anchor=self.tmp), expected_res)
+                self.assertEqual(state["enter_count"], 1)
+                self.assertFalse(state["active"])
+                self.assertEqual(state["events"], ["pin_enter", "stage", "link", "unlink", "pin_exit"])
+                self.assertFalse(next(iter(state["staged"])).exists())
+        self.assertEqual(imm.read_bytes(), b"imm-v1")
 
     def test_win32_launch_requires_job_list_and_closes_pipes_without_leaks(self):
         # C7: JOB_LIST attribute failure propagates before CreateProcessW is ever called.
