@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import stat
 import subprocess
@@ -56,7 +57,7 @@ from platform_compat import (
     signal_name,
     windows_unverified_run_guidance,
 )
-from platform_compat import _win32_launch, _win32_security, locks
+from platform_compat import _win32_launch, _win32_security, locks, process
 from platform_compat.locks import _atomic_replace_with_retry
 from platform_compat.security import (
     ACCESS_ALLOWED_ACE_TYPE,
@@ -409,6 +410,73 @@ class WindowsResolverAndQuotingUnitTests(PlatformCompatUnitBase):
         self.assertNotIsInstance(ctx.exception, (FileNotFoundError, PermissionError))
         self.assertIn("PF-1", str(ctx.exception))
 
+    def test_resolve_windows_executable_root_relative_cwd_drive_and_dotted_explicit(self):
+        # C17: root-relative explicit paths and root-relative PATH entries bind to cwd's drive,
+        # not the caller's process drive; explicit dotted non-PATHEXT paths also probe PATHEXT.
+        virtual_files = {
+            r"C:\tools\python.exe",
+            r"C:\bin\tool.exe",
+            r"D:\tools\python.exe",
+            r"D:\bin\tool.exe",
+            r"D:\work\Scripts\python3.13.exe",
+            r"D:\work\sub\app.exe",
+            r"\\srv\share\tool.exe",
+        }
+        probed = []
+
+        def fake_check(cand):
+            probed.append(cand)
+            return "file" if cand in virtual_files else "missing"
+
+        env = {"PATH": r"\bin", "PATHEXT": ".EXE;.CMD;.BAT"}
+        with mock.patch.object(process, "_check_candidate_file", side_effect=fake_check), \
+                mock.patch.object(os, "listdir", side_effect=OSError("virtual")):
+            # Explicit root-relative executable binds to D: (cwd's drive), never C:.
+            probed.clear()
+            self.assertEqual(
+                resolve_windows_executable([r"\tools\python.exe"], cwd=r"D:\work", env=env),
+                r"D:\tools\python.exe",
+            )
+            self.assertEqual(probed, [r"D:\tools\python.exe"])
+
+            # Root-relative PATH entry binds to D: (cwd's drive), never C:.
+            probed.clear()
+            self.assertEqual(
+                resolve_windows_executable(["tool"], cwd=r"D:\work", env=env),
+                r"D:\bin\tool.exe",
+            )
+            self.assertIn(r"D:\bin\tool.exe", probed)
+            self.assertFalse(any(p.startswith("C:") or p.startswith("\\bin") for p in probed))
+
+            # Explicit dotted non-PATHEXT path probes exact then PATHEXT variants.
+            probed.clear()
+            self.assertEqual(
+                resolve_windows_executable([r"Scripts\python3.13"], cwd=r"D:\work", env=env),
+                r"D:\work\Scripts\python3.13.exe",
+            )
+            self.assertEqual(probed[0], r"D:\work\Scripts\python3.13")
+            self.assertIn(r"D:\work\Scripts\python3.13.exe", probed)
+
+            # Same-drive drive-relative joins onto cwd; UNC stays untouched.
+            self.assertEqual(
+                resolve_windows_executable([r"d:sub\app.exe"], cwd=r"D:\work", env=env),
+                r"D:\work\sub\app.exe",
+            )
+            self.assertEqual(
+                resolve_windows_executable([r"\\srv\share\tool.exe"], cwd=r"D:\work", env=env),
+                r"\\srv\share\tool.exe",
+            )
+
+        # Real filesystem check for explicit dotted non-PATHEXT path (e.g. Scripts/python3.13 -> .exe).
+        scripts_dir = self.tmp / "Scripts"
+        scripts_dir.mkdir()
+        py313 = scripts_dir / "python3.13.exe"
+        py313.write_bytes(b"MZ")
+        self.assertEqual(
+            resolve_windows_executable(["Scripts/python3.13"], cwd=self.tmp, env={"PATH": "", "PATHEXT": ".EXE;.CMD"}),
+            str(py313),
+        )
+
 
 class LocksAndSecurityPosixUnitTests(PlatformCompatUnitBase):
     def test_atomic_replace_retry_backoff_revalidation_and_exhaustion(self):
@@ -735,12 +803,47 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 raise ValueError("caller body boom")
 
     def test_windows_path_command_strings_match_argv_classification_and_runner(self):
-        # C3: drive, UNC, relative virtualenv, and quoted Windows paths preserve backslashes.
+        # C3 + C16: explicit POSIX vs Windows dialect parity across split_shell_tokens,
+        # classify_command, detect_runner, and parse_final_gate_invocation (runs on every host).
         policy = test_gate.DEFAULT_POLICY
-        cases = [
+
+        # 1) POSIX dialect: zero Windows heuristics; exact parity with shlex.split(..., posix=True).
+        posix_cases = (
+            r"pytest test_a\.py",
+            r"pytest test_用例\.py",
+            r"pytest -k foo\.bar\.baz",
+            r"gradle test --tests com\.foo\.Bar",
+            r"echo a\ b a\;b",
+        )
+        for cmd in posix_cases:
+            with self.subTest(dialect="posix", cmd=cmd):
+                expected_argv = shlex.split(cmd, posix=True)
+                self.assertEqual(invocation_error.split_shell_tokens(cmd, dialect="posix"), expected_argv)
+                self.assertEqual(test_gate._safe_split_tokens(cmd, dialect="posix"), expected_argv)
+                self.assertEqual(test_gate._read_shell(cmd, dialect="posix")[1], expected_argv)
+                spec = test_gate.parse_final_gate_invocation(cmd, None, str(self.tmp), dialect="posix")
+                self.assertEqual(spec["exec_argv"], expected_argv)
+
+        # 2) Windows dialect: full parity between command strings and argv across all path shapes.
+        win_cases = (
             (
                 r"C:\Python313\python.exe -m pytest tests/test_a.py",
                 [r"C:\Python313\python.exe", "-m", "pytest", "tests/test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"C:\工具[1]\Scripts\python.exe -m pytest tests\unit",
+                [r"C:\工具[1]\Scripts\python.exe", "-m", "pytest", r"tests\unit"],
+                "task-full", "pytest",
+            ),
+            (
+                r"C:\dir=1\#2\{3}\!4\python.exe -m pytest tests\test_a.py",
+                [r"C:\dir=1\#2\{3}\!4\python.exe", "-m", "pytest", r"tests\test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r".venv/Scripts\python.exe -m pytest tests\test_a.py",
+                [r".venv/Scripts\python.exe", "-m", "pytest", r"tests\test_a.py"],
                 "focused", "pytest",
             ),
             (
@@ -759,8 +862,13 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 "focused", "pytest",
             ),
             (
-                r"Scripts\python.exe -m pytest tests/test_a.py",
-                [r"Scripts\python.exe", "-m", "pytest", "tests/test_a.py"],
+                r"Scripts\python -m pytest tests\test_a.py",
+                [r"Scripts\python", "-m", "pytest", r"tests\test_a.py"],
+                "focused", "pytest",
+            ),
+            (
+                r"\tools\python.exe -m pytest tests\test_a.py",
+                [r"\tools\python.exe", "-m", "pytest", r"tests\test_a.py"],
                 "focused", "pytest",
             ),
             (
@@ -779,33 +887,13 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 "focused", "pytest",
             ),
             (
-                r'"\\server\share\python.exe" -m pytest tests/test_a.py',
-                [r"\\server\share\python.exe", "-m", "pytest", "tests/test_a.py"],
+                r'"\\服务器\共享[1]\python.exe" -m pytest tests\test_a.py',
+                [r"\\服务器\共享[1]\python.exe", "-m", "pytest", r"tests\test_a.py"],
                 "focused", "pytest",
             ),
             (
-                r"C:\测试\工具\python.exe -m pytest tests/test_a.py",
-                [r"C:\测试\工具\python.exe", "-m", "pytest", "tests/test_a.py"],
-                "focused", "pytest",
-            ),
-            (
-                r".\测试\Scripts\python.exe -m pytest tests/test_a.py",
-                [r".\测试\Scripts\python.exe", "-m", "pytest", "tests/test_a.py"],
-                "focused", "pytest",
-            ),
-            (
-                r"测试\pytest.exe tests/test_a.py",
-                [r"测试\pytest.exe", "tests/test_a.py"],
-                "focused", "pytest",
-            ),
-            (
-                r"测试\工具\python.exe -m pytest tests/test_a.py",
-                [r"测试\工具\python.exe", "-m", "pytest", "tests/test_a.py"],
-                "focused", "pytest",
-            ),
-            (
-                r'"\\服务器\共享\python.exe" -m pytest tests/test_a.py',
-                [r"\\服务器\共享\python.exe", "-m", "pytest", "tests/test_a.py"],
+                r"\\服务器\共享[1]\python.exe -m pytest tests\test_a.py",
+                [r"\\服务器\共享[1]\python.exe", "-m", "pytest", r"tests\test_a.py"],
                 "focused", "pytest",
             ),
             (
@@ -813,52 +901,83 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
                 [r"\\服务器\共享 目录\python.exe", "-m", "pytest", "tests/test_a.py"],
                 "focused", "pytest",
             ),
-            (
-                r"\\服务器\共享\python.exe -m pytest tests/test_a.py",
-                [r"\\服务器\共享\python.exe", "-m", "pytest", "tests/test_a.py"],
-                "focused", "pytest",
-            ),
-        ]
-        for cmd, argv, expected_tier, expected_runner in cases:
-            with self.subTest(cmd=cmd):
-                self.assertEqual(invocation_error.split_shell_tokens(cmd), argv)
-                cls_cmd = test_gate.classify_command(cmd, str(self.tmp), policy)
+        )
+        for cmd, argv, expected_tier, expected_runner in win_cases:
+            with self.subTest(dialect="windows", cmd=cmd):
+                self.assertEqual(invocation_error.split_shell_tokens(cmd, dialect="windows"), argv)
+                cls_cmd = test_gate.classify_command(cmd, str(self.tmp), policy, dialect="windows")
                 cls_argv = test_gate.classify_segment(cmd, argv, policy)
                 self.assertEqual(cls_cmd["tier"], expected_tier)
                 self.assertEqual(cls_argv[0], expected_tier)
                 self.assertEqual(cls_cmd["framework"], cls_argv[1])
-                self.assertEqual(invocation_error.detect_runner(command=cmd), expected_runner)
+                self.assertEqual(invocation_error.detect_runner(command=cmd, dialect="windows"), expected_runner)
                 self.assertEqual(invocation_error.detect_runner(exec_argv=argv), expected_runner)
-                spec_cmd = test_gate.parse_final_gate_invocation(cmd, None, str(self.tmp))
+                spec_cmd = test_gate.parse_final_gate_invocation(cmd, None, str(self.tmp), dialect="windows")
                 spec_argv = test_gate.parse_final_gate_invocation(None, argv, str(self.tmp))
                 self.assertEqual(spec_cmd["argv"], spec_argv["argv"])
                 self.assertEqual(spec_cmd["exec_argv"], spec_argv["exec_argv"])
                 self.assertEqual(spec_cmd["exec_argv"][0], argv[0])
-        # Explicit leading double-backslash check for quoted localized UNC shares.
-        unc_spec = test_gate.parse_final_gate_invocation(
-            r'"\\服务器\共享\python.exe" -m pytest tests/test_a.py', None, str(self.tmp)
-        )
-        self.assertEqual(unc_spec["exec_argv"][0], r"\\服务器\共享\python.exe")
-        unc_space_spec = test_gate.parse_final_gate_invocation(
-            r'"\\服务器\共享 目录\python.exe" -m pytest tests/test_a.py', None, str(self.tmp)
-        )
-        self.assertEqual(unc_space_spec["exec_argv"][0], r"\\服务器\共享 目录\python.exe")
 
-        # POSIX escapes remain intact.
-        self.assertEqual(test_gate._safe_split_tokens(r"echo a\ b a\;b"), ["echo", "a b", "a;b"])
-        self.assertEqual(test_gate._read_shell(r"echo a\ b a\;b")[1], ["echo", "a b", "a;b"])
+        # Quoted trailing backslash with && splits cleanly into 2 segments and classifies as focused.
+        cd_cmd = r'cd "C:\repo\" && python -m pytest tests\test_a.py'
+        cd_segs = test_gate.split_shell_segments_with_ops(cd_cmd, dialect="windows")
+        self.assertEqual(len(cd_segs), 2)
+        self.assertEqual(cd_segs[0][0], r'cd "C:\repo\"')
+        self.assertEqual(cd_segs[0][3], "&&")
+        self.assertEqual(cd_segs[1][0], r"python -m pytest tests\test_a.py")
+        cd_cls = test_gate.classify_command(cd_cmd, str(self.tmp), policy, dialect="windows")
+        self.assertEqual((cd_cls["tier"], cd_cls["framework"]), ("focused", "pytest"))
+        self.assertEqual(invocation_error.detect_runner(command=cd_cmd, dialect="windows"), "pytest")
+        cd_spec = test_gate.parse_final_gate_invocation(cd_cmd, None, str(self.tmp), dialect="windows")
+        self.assertEqual(cd_spec["exec_argv"], ["python", "-m", "pytest", r"tests\test_a.py"])
+
+        # Internal escaped double quote remains escaped in Windows dialect.
+        self.assertEqual(
+            invocation_error.split_shell_tokens(r'python.exe -c "print(\"hi\")"', dialect="windows"),
+            ["python.exe", "-c", 'print("hi")'],
+        )
+        self.assertEqual(
+            test_gate._read_shell(r'python.exe -c "print(\"hi\")"', dialect="windows")[1],
+            ["python.exe", "-c", 'print("hi")'],
+        )
+
+        # Auto-detection preserves cross-platform drive/UNC commands and rejects invalid dialect names.
+        unc_spec = test_gate.parse_final_gate_invocation(
+            r'"\\服务器\共享[1]\python.exe" -m pytest tests\test_a.py', None, str(self.tmp)
+        )
+        self.assertEqual(unc_spec["exec_argv"][0], r"\\服务器\共享[1]\python.exe")
+        with self.assertRaises(ValueError):
+            invocation_error.resolve_command_dialect("pytest", dialect="invalid")
 
     def test_executable_normalization_shells_push_trace_and_tampering(self):
-        # C4: bash.exe final-gate blocking, git.exe PushTrace, bash.exe -c nested classification, backslash tampering.
+        # C4: reject POSIX and native Windows shells (cmd, powershell, pwsh) by bare name,
+        # full Windows path, and behind wrappers, via both argv and command-string input.
         policy = test_gate.DEFAULT_POLICY
-        for bad_cmd, bad_argv in (
+        bad_invocations = [
             (r"C:\Git\bin\bash.exe -c 'pytest'", None),
             (None, [r"C:\Git\bin\bash.exe", "-c", "pytest"]),
             (r"command.exe -p pytest", None),
+        ]
+        for shell_name in ("cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"):
+            bad_invocations.append((f"{shell_name} /c pytest", None))
+            bad_invocations.append((None, [shell_name, "/c", "pytest"]))
+            bad_invocations.append((f"env FOO=1 timeout 60 {shell_name} /c pytest", None))
+            bad_invocations.append((None, ["env", "FOO=1", "timeout", "60", shell_name, "/c", "pytest"]))
+        for full_shell in (
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
         ):
+            quoted = f'"{full_shell}"' if " " in full_shell else full_shell
+            bad_invocations.append((f"{quoted} /c pytest", None))
+            bad_invocations.append((None, [full_shell, "/c", "pytest"]))
+            bad_invocations.append((f"FOO=1 timeout 30 {quoted} /c pytest", None))
+            bad_invocations.append((None, ["FOO=1", "timeout", "30", full_shell, "/c", "pytest"]))
+
+        for bad_cmd, bad_argv in bad_invocations:
             with self.subTest(bad_cmd=bad_cmd, bad_argv=bad_argv):
                 with self.assertRaisesRegex(ValueError, "UNSAFE_FINAL_GATE_SHELL"):
-                    test_gate.parse_final_gate_invocation(bad_cmd, bad_argv, str(self.tmp))
+                    test_gate.parse_final_gate_invocation(bad_cmd, bad_argv, str(self.tmp), dialect="windows")
 
         trace = test_gate.PushTrace(self.tmp)
         trace.segment(r"C:\Git\cmd\git.exe push origin main")
@@ -871,11 +990,11 @@ class AdoptedModulesUnitTests(PlatformCompatUnitBase):
 
         child_ctx = {"role": "child-delegate", "stateFile": self.tmp / "t3-workflow-state.json"}
         tamper_cmd = r"python.exe plugins\t3-workflow\scripts\t3-test-gate.py unlock-final"
-        tamper_toks = test_gate._read_shell(tamper_cmd)[1]
+        tamper_toks = test_gate._read_shell(tamper_cmd, dialect="windows")[1]
         self.assertEqual(test_gate._detect_segment_tampering(tamper_cmd, tamper_toks, child_ctx)[0],
                          "CHILD_WORKTREE_CANNOT_UNLOCK")
         sh_cmd = r"bash.exe plugins\t3-workflow\scripts\t3-workflow-state.sh update-test-gate"
-        sh_toks = test_gate._read_shell(sh_cmd)[1]
+        sh_toks = test_gate._read_shell(sh_cmd, dialect="windows")[1]
         self.assertEqual(test_gate._detect_segment_tampering(sh_cmd, sh_toks, child_ctx)[0],
                          "CHILD_WORKTREE_CANNOT_UNLOCK")
 
@@ -902,11 +1021,13 @@ class Win32BackendContractUnitTests(PlatformCompatUnitBase):
         self.assertEqual(_win32_security._resolve_walk_bounds(nested_missing, None, create=False),
                          (self.tmp / "a" / "b", ("c",)))
 
-        # C8: _open_pinned_dir omits FILE_SHARE_DELETE.
+        # C8: _open_pinned_dir requests FILE_LIST_DIRECTORY (0x0001) and omits FILE_SHARE_DELETE.
+        desired_accesses = []
         share_modes = []
         k32_open = mock.MagicMock()
 
         def fake_create_file(path, access, share, sa, disp, flags, tmpl):
+            desired_accesses.append(access)
             share_modes.append(share)
             return 202
 
@@ -919,6 +1040,8 @@ class Win32BackendContractUnitTests(PlatformCompatUnitBase):
         with mock.patch.object(_win32_security, "_dlls", return_value=(k32_open, mock.MagicMock())):
             h = _win32_security._open_pinned_dir(self.tmp)
         self.assertEqual(h, 202)
+        self.assertEqual(len(desired_accesses), 1)
+        self.assertEqual(desired_accesses[0] & _win32_security.FILE_LIST_DIRECTORY, 0x0001)
         self.assertEqual(share_modes, [_win32_security.FILE_SHARE_READ | _win32_security.FILE_SHARE_WRITE])
         self.assertEqual(share_modes[0] & _win32_security.FILE_SHARE_DELETE, 0)
 
@@ -1299,6 +1422,20 @@ class Win32BackendContractUnitTests(PlatformCompatUnitBase):
         self.assertEqual(len(k32_c11b.closed_handles), len(set(k32_c11b.closed_handles)))
         self.assertNotIn(1002, k32_c11b.closed_handles)
         self.assertNotIn(1004, k32_c11b.closed_handles)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows kernel delete sharing")
+    def test_win32_pin_directory_blocks_empty_directory_rename_until_released(self):
+        # C8 live kernel verification: holding win32_pin_directory on an empty directory
+        # with no open child handles prevents rename/delete until the pin is released.
+        pinned_dir = self.tmp / "empty_pin_dir"
+        renamed_dir = self.tmp / "empty_pin_dir_renamed"
+        pinned_dir.mkdir()
+        with _win32_security.win32_pin_directory(pinned_dir, anchor=self.tmp):
+            with self.assertRaises(PermissionError):
+                os.rename(pinned_dir, renamed_dir)
+        os.rename(pinned_dir, renamed_dir)
+        self.assertTrue(renamed_dir.is_dir())
+        self.assertFalse(pinned_dir.exists())
 
 
 if __name__ == "__main__":

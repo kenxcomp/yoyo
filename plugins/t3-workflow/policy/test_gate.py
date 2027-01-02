@@ -74,6 +74,8 @@ TIMEOUT_KEYS = ("quietTimeoutSeconds", "wallTimeoutSeconds")
 
 TRANSPARENT_WRAPPERS = frozenset({"time", "nohup", "command", "exec", "setsid", "xcrun"})
 SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+WINDOWS_SHELL_BINARIES = frozenset({"cmd", "powershell", "pwsh"})
+FINAL_GATE_SHELL_BINARIES = SHELL_BINARIES | WINDOWS_SHELL_BINARIES
 SCRIPT_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl"})
 SHELL_GRAMMAR_PREFIXES = frozenset({"{", "!", "if", "then", "do", "else", "elif", "while", "until", "coproc"})
 SHELL_GRAMMAR_SUFFIXES = frozenset({"}", "fi", "done"})
@@ -432,7 +434,7 @@ def _comments(text):
     return found
 
 
-def _extract_command_substitutions(text, has_comments=False):
+def _extract_command_substitutions(text, has_comments=False, *, dialect="posix"):
     """Extract inner command strings from $(...) and `...` outside single quotes and comments."""
     subs = []
     comments = _comments(text) if has_comments else {}
@@ -442,9 +444,22 @@ def _extract_command_substitutions(text, has_comments=False):
     in_double = False
     while i < n:
         ch = text[i]
-        if ch == "\\" and not in_single and i + 1 < n:
-            i += 2
-            continue
+        if ch == "\\" and not in_single:
+            if dialect == "posix":
+                if i + 1 < n:
+                    i += 2
+                    continue
+            else:
+                if (
+                    in_double
+                    and i + 1 < n
+                    and text[i + 1] == '"'
+                    and not invocation_error.is_windows_closing_quote_backslash(text, i)
+                ):
+                    i += 2
+                    continue
+                i += 1
+                continue
         if ch == "'" and not in_double:
             in_single = not in_single
             i += 1
@@ -700,8 +715,9 @@ def _count_top_level_heredocs(segment):
     return cnt
 
 
-def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
+def split_shell_segments_with_ops(command, *, _heredocs_stripped=False, dialect=None):
     """Split shell command into [(text, is_subshell, sep_before, sep_after)] preserving subshells cleanly."""
+    eff_dialect = invocation_error.resolve_command_dialect(command, dialect=dialect)
     if not _heredocs_stripped:
         command = _strip_heredocs(command)
     segments = []
@@ -732,11 +748,27 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
 
     while i < n:
         ch = command[i]
-        if ch == "\\" and not in_single and i + 1 < n:
-            buf.append(ch)
-            buf.append(command[i + 1])
-            i += 2
-            continue
+        if ch == "\\" and not in_single:
+            if eff_dialect == "posix":
+                if i + 1 < n:
+                    buf.append(ch)
+                    buf.append(command[i + 1])
+                    i += 2
+                    continue
+            else:
+                if (
+                    in_double
+                    and i + 1 < n
+                    and command[i + 1] == '"'
+                    and not invocation_error.is_windows_closing_quote_backslash(command, i)
+                ):
+                    buf.append(ch)
+                    buf.append(command[i + 1])
+                    i += 2
+                    continue
+                buf.append(ch)
+                i += 1
+                continue
         end = i if in_single else _nested_end(command, i)
         end = comments.get(i, end)
         if end > i:
@@ -759,7 +791,7 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
                 if paren_depth == 0 and _prefix_allows_subshell(prefix_str):
                     paren_depth = 1
                     is_sub = True
-                    sub_negated = any(t == "!" for t in _safe_split_tokens(prefix_str))
+                    sub_negated = any(t == "!" for t in _safe_split_tokens(prefix_str, dialect=eff_dialect))
                     buf = []
                     i += 1
                     continue
@@ -798,8 +830,8 @@ def split_shell_segments_with_ops(command, *, _heredocs_stripped=False):
     return segments
 
 
-def split_shell_segments(command):
-    return [seg for seg, _, _, _, _ in split_shell_segments_with_ops(command)]
+def split_shell_segments(command, *, dialect=None):
+    return [seg for seg, _, _, _, _ in split_shell_segments_with_ops(command, dialect=dialect)]
 
 
 def _peel_env_and_wrappers(tokens, cur_cwd, *, expand_env_split=True):
@@ -810,13 +842,13 @@ def _peel_env_and_wrappers(tokens, cur_cwd, *, expand_env_split=True):
     return cwd, env_overrides, rem
 
 
-def parse_final_gate_invocation(cmd_str, argv, base_cwd):
+def parse_final_gate_invocation(cmd_str, argv, base_cwd, *, dialect=None):
     """Whether a managed run may start this command directly (always with shell=False), and how.
 
     Only for a command that is about to start. `read_command` tells what a command is, also one that is refused here.
     Accepts either direct argv (`run -- <cmd...>`) or a single simple `--command` string
     (with optional single leading `cd <dir> &&`), rejecting shell operators (; || | & newlines),
-    subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/eval).
+    subshells, command substitutions, negation (!), and shell binaries (sh/bash/zsh/cmd/powershell/pwsh/eval).
     `segment` of the result is the raw text of the executed command without that `cd`. Admission matches the policy
     patterns against the same text, so every later decision about the run has to use it too.
     """
@@ -827,16 +859,17 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     else:
         if not cmd_str or not cmd_str.strip():
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: empty final-gate command")
+        eff_dialect = invocation_error.resolve_command_dialect(cmd_str, dialect=dialect)
         comments = _comments(cmd_str) if _names_xcodebuild(cmd_str) else {}
-        if _extract_command_substitutions(cmd_str, bool(comments)) or "`" in cmd_str[:min(comments, default=None)]:
+        if _extract_command_substitutions(cmd_str, bool(comments), dialect=eff_dialect) or "`" in cmd_str[:min(comments, default=None)]:
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: command substitutions are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
-        segs = split_shell_segments_with_ops(cmd_str)
+        segs = split_shell_segments_with_ops(cmd_str, dialect=eff_dialect)
         if not segs or len(segs) > 2:
             raise ValueError("UNSAFE_FINAL_GATE_SHELL: final-gate runs must execute a single command per invocation (use 'run -- <cmd>')")
         for seg, is_sub, sep_b, sep_a, sub_neg in segs:
             if is_sub or sub_neg or sep_b in (";", "||", "|", "&", "\n") or sep_a in (";", "||", "|", "&", "\n"):
                 raise ValueError("UNSAFE_FINAL_GATE_SHELL: shell operators (;, ||, |, &, subshells, !) are forbidden in final-gate runs; pass direct argv via 'run -- <cmd>'")
-        texts = [_read_shell(seg[0]) for seg in segs]
+        texts = [_read_shell(seg[0], dialect=eff_dialect) for seg in segs]
         is_redirected = any(row[2] for row in texts)
         if len(segs) == 2:
             first_toks = texts[0][1]
@@ -884,7 +917,7 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     if not unwrapped or not exec_argv:
         raise ValueError("UNSAFE_FINAL_GATE_SHELL: missing executable command")
     for cmd0 in (normalize_executable_name(exec_argv[0]), normalize_executable_name(_executable_words(unwrapped)[0])):
-        if cmd0 in SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
+        if cmd0 in FINAL_GATE_SHELL_BINARIES or cmd0 in ("eval", "exec", "source", "."):
             raise ValueError(
                 f"UNSAFE_FINAL_GATE_SHELL: invoking shell '{cmd0}' in final-gate is forbidden so exit codes cannot be masked; pass the test command directly via 'run -- <cmd>'"
             )
@@ -899,8 +932,8 @@ def parse_final_gate_invocation(cmd_str, argv, base_cwd):
     }
 
 
-def _safe_split_tokens(segment):
-    return invocation_error.split_shell_tokens(segment)
+def _safe_split_tokens(segment, *, dialect=None):
+    return invocation_error.split_shell_tokens(segment, dialect=dialect)
 
 
 # A redirection with its file descriptor, the start of a process substitution, and the pieces of a shell text that are
@@ -913,23 +946,35 @@ _PIECE_RE = re.compile(r"""\\.|'[^']*'|[ \t\r\n]+|\d+|[^ \t\r\n\d\\'"`$<>&]+|.""
 _CONTINUATION_RE = re.compile(r"\\(?:\n|$)|(\\.)", re.DOTALL)
 
 
-def _double_quoted(text, index):
+def _double_quoted(text, index, *, dialect="posix"):
     """The index behind the string in double quotes at `index`, and its value. A nested part stays as it is written."""
     value, end = "", index + 1
-    is_unc = bool(invocation_error._WIN_UNC_DQ_RE.match(text, end))
     while end < len(text) and text[end] != '"':
         start, end = end, _nested_end(text, end)
         if end == start:
+            if dialect == "windows":
+                if (
+                    text[start] == "\\"
+                    and start + 1 < len(text)
+                    and text[start + 1] == '"'
+                    and not invocation_error.is_windows_closing_quote_backslash(text, start)
+                ):
+                    value += '"'
+                    end = start + 2
+                    continue
+                value += text[start]
+                end = start + 1
+                continue
             end += 2 if text[start] == "\\" else 1
         piece = text[start:end]
-        if is_unc and start == index + 1 and piece == "\\\\":
+        if dialect == "windows":
             value += piece
         else:
             value += {"\\\n": "", '\\"': '"', "\\\\": "\\", "\\$": "$", "\\`": "`"}.get(piece, piece)
     return (end + 1, value) if end < len(text) else (index + 1, '"')
 
 
-def _read_shell(segment):
+def _read_shell(segment, *, dialect="posix"):
     """The text of a segment without what only the shell reads, its words, and whether it has a redirection.
 
     Every reader of a command text uses these words. A nested part, which is `$(...)`, `$((...))`, backticks, `<(...)`,
@@ -939,7 +984,6 @@ def _read_shell(segment):
     function reads its content."""
     out, words, index, state, is_redirected = [], [], 0, "blank", False
     comments = _comments(segment)
-    has_backslash = "\\" in segment
     while index < len(segment):
         # The comment behind any other command is still read, so that no tier outside of heavy builds changes.
         end = comments.get(index)
@@ -963,15 +1007,13 @@ def _read_shell(segment):
             piece = value = segment[index:end]
             if not is_process and not piece.startswith("$(("):
                 cut = 2 if piece[0] == "$" else 1
-                piece = piece[:cut] + _read_shell(piece[cut:-1])[0] + piece[-1]
-        elif has_backslash and state != "word" and (
-            win_m := invocation_error._WIN_PATH_TOKEN_RE.match(segment, index)
-        ):
-            end = win_m.end()
-            piece = value = segment[index:end]
+                piece = piece[:cut] + _read_shell(piece[cut:-1], dialect=dialect)[0] + piece[-1]
+        elif dialect == "windows" and segment[index] == "\\":
+            end = index + 1
+            piece = value = "\\"
         elif segment[index] == '"':
-            end, value = _double_quoted(segment, index)
-            piece = _CONTINUATION_RE.sub(r"\1", segment[index:end])
+            end, value = _double_quoted(segment, index, dialect=dialect)
+            piece = segment[index:end] if dialect == "windows" else _CONTINUATION_RE.sub(r"\1", segment[index:end])
         else:
             end = _PIECE_RE.match(segment, index).end()
             piece = value = segment[index:end]
@@ -1085,9 +1127,10 @@ class PushTrace:
             self.stack.append(here)
         self.previous, self.directory = here, target
 
-    def segment(self, segment):
+    def segment(self, segment, *, dialect=None):
         """Record a push or an exported GIT_DIR. Returns the directory and GIT_DIR that a nested shell inherits."""
-        tokens = _strip_shell_grammar(_read_shell(segment)[1])
+        eff_dialect = invocation_error.resolve_command_dialect(segment, dialect=dialect)
+        tokens = _strip_shell_grammar(_read_shell(segment, dialect=eff_dialect)[1])
         directory, env, words, aborted = invocation_error.peel_command_wrappers(tokens, cur_cwd=self.directory)
         if directory != self.directory:
             directory = _literal_path(str(directory), None)
@@ -1157,7 +1200,7 @@ class PushTrace:
         return found
 
 
-def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
+def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False, *, dialect=None):
     """Expand shell command into [(candidate_cwds_tuple, raw_segment, unwrapped_tokens, env_overrides, heredoc_body)] recursively.
 
     `trace` collects the publication targets and never changes the result. With `start_dirs`, the directories are those
@@ -1166,11 +1209,12 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
         if trace and depth > 6 and "push" in (command or ""):
             trace.unresolved()
         return []
+    eff_dialect = invocation_error.resolve_command_dialect(command, dialect=dialect)
     results = []
 
     def nested(text, cwds, inner):
         for i, cand_cwd in enumerate(cwds):
-            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner, True))
+            results.extend(expand_commands(text, cand_cwd, depth + 1, None if i else inner, True, dialect=eff_dialect))
 
     cur_cwd = Path(base_cwd).resolve()
     old_cwd = cur_cwd
@@ -1182,7 +1226,9 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
     has_comments = _names_xcodebuild(stripped_cmd)
     hd_idx = 0
 
-    for seg, is_sub, sep_before, sep_after, _ in split_shell_segments_with_ops(stripped_cmd, _heredocs_stripped=True):
+    for seg, is_sub, sep_before, sep_after, _ in split_shell_segments_with_ops(
+        stripped_cmd, _heredocs_stripped=True, dialect=eff_dialect
+    ):
         if is_sub:
             nested(seg, possible_cwds, trace and trace.enter())
             prev_was_cd = False
@@ -1194,10 +1240,10 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
             seg_hd_body = "\n".join(hd_bodies[hd_idx : hd_idx + seg_hd_cnt])
             hd_idx += seg_hd_cnt
 
-        for sub in _extract_command_substitutions(seg, has_comments):
+        for sub in _extract_command_substitutions(seg, has_comments, dialect=eff_dialect):
             nested(sub, possible_cwds, trace and trace.enter())
 
-        tokens = _strip_shell_grammar(_read_shell(seg)[1])
+        tokens = _strip_shell_grammar(_read_shell(seg, dialect=eff_dialect)[1])
         if not tokens or has_comments and tokens[0].startswith("#"):
             prev_was_cd = False
             continue
@@ -1241,7 +1287,7 @@ def expand_commands(command, base_cwd, depth=0, trace=None, start_dirs=False):
             possible_cwds = [cur_cwd]
         prev_was_cd = False
 
-        here = trace.segment(seg) if trace else None
+        here = trace.segment(seg, dialect=eff_dialect) if trace else None
 
         # Unwrap leading env vars and transparent command wrappers via the shared helper.
         seg_cwds = []
@@ -1828,7 +1874,7 @@ _PLAIN_HEAD_RE = re.compile(r"""BLANK*
     (?:"(?:VARIABLE)?(?:LITERAL|[ ])*SCRIPT"|'(?:LITERAL|[ ])*SCRIPT'|(?:VARIABLE|"VARIABLE")?LITERAL*SCRIPT)(?=\s|$)"""
     .replace("BLANK", r"(?:[ \t]|(?<!\S)\\\n)").replace("LITERAL", "[\\w@%+.,:=/~-]").replace("VARIABLE", _PLAIN_VARIABLE)
     .replace("SCRIPT", re.escape(HOOK_MARKER)), re.VERBOSE)
-_PLAIN_ARGUMENTS_RE = re.compile(r"""(?:[ \t]|\\.|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|VARIABLE|'[^']*'
+_PLAIN_ARGUMENTS_RE = re.compile(r"""(?:[ \t]|\\.|\\(?=\Z)|[^\s(){}"'`\\$<>|&;#]\#*|\{[\w.,/-]*\}|VARIABLE|'[^']*'
     |"(?:[^"`\\$]|\\.|\$(?=[\s"])|VARIABLE)*"
     |<<-?[ \t]*(?:'\w+'|"\w+"|\\\w+)(?=\s|$)|[<>]&[\d-](?=\s|$)|<(?:<<|>)?(?![<>&(])|>>?\|?(?![<>&|(]))*
     (?:&>>?\|?[ \t]*(?:[^\s(){}"'`\\$<>|&;#]|VARIABLE)+(?:[ \t]+\d>&\d)?[ \t]*)?
@@ -2174,19 +2220,23 @@ def classify_segment(raw_segment, tokens, policy, more_texts=()):
 Decision = namedtuple("Decision", "tier framework target_count hint heavy_reason evidence_kind")
 
 
-def _command_text(raw_segment):
+def _command_text(raw_segment, *, dialect=None):
     """The text of the command that a segment runs, without what only the shell reads, and whether that was a redirection."""
-    text, _, is_redirected = _read_shell(raw_segment)
+    eff_dialect = invocation_error.resolve_command_dialect(raw_segment, dialect=dialect)
+    text, _, is_redirected = _read_shell(raw_segment, dialect=eff_dialect)
     return _OUTER_GRAMMAR_RE.sub("", text), is_redirected
 
 
-def decide_segment(raw_segment, tokens, policy):
+def decide_segment(raw_segment, tokens, policy, *, dialect=None):
     """The one decision about a command for hook, check, run, unlock, failure capture and correction."""
-    (text, is_redirected), words = _command_text(raw_segment), _executable_words(tokens)
+    eff_dialect = invocation_error.resolve_command_dialect(raw_segment, dialect=dialect)
+    (text, is_redirected), words = _command_text(raw_segment, dialect=eff_dialect), _executable_words(tokens)
     if tokens and _is_plain_managed_call(raw_segment):
         return Decision(*_MANAGED_CLASS, None, VERIFICATION)
     # A pattern can also be written for the words that shlex makes of a nested part or a line continuation.
-    split = invocation_error.peel_command_wrappers(_strip_shell_grammar(_safe_split_tokens(raw_segment)))[2]
+    split = invocation_error.peel_command_wrappers(
+        _strip_shell_grammar(_safe_split_tokens(raw_segment, dialect=eff_dialect))
+    )[2]
     written = (raw_segment, " ".join(split))
     tier, framework, count, hint = classify_segment(text, tokens, policy, written)
     decided = Decision(tier, framework, count, hint, None, VERIFICATION)
@@ -2247,10 +2297,11 @@ def read_command(command, cwd, ctx, option=None):
 
 def _managed_arguments(raw_segment, suite_key, root, cwd, start):
     """What `run` needs to start exactly this suite from `cwd`, or a placeholder if no such line is certain."""
-    text, _ = _command_text(raw_segment)
+    eff_dialect = invocation_error.resolve_command_dialect(raw_segment)
+    text, _ = _command_text(raw_segment, dialect=eff_dialect)
     # What the shell still expands would be quoted below. In double quotes, that is only `$` and a backtick.
     unquoted = re.sub(r"""\\.|'[^']*'|"((?:\\.|[^"\\])*)\"""", lambda found: re.sub(r"\\.|[^$`]", "", found[1] or ""), text)
-    words = _strip_shell_grammar(_read_shell(raw_segment)[1])
+    words = _strip_shell_grammar(_read_shell(raw_segment, dialect=eff_dialect)[1])
     for directory in () if re.search(r"""[$`*?\[~{(#'"]""", unquoted) else (cwd, start):
         try:
             spec = parse_final_gate_invocation(None, words, directory)
@@ -2271,9 +2322,10 @@ def _heavy_hint(arguments, tier):
             "A build that is always free needs an allowCommands entry in the trusted test policy.")
 
 
-def classify_command(command, cwd, policy):
+def classify_command(command, cwd, policy, *, dialect=None):
     """Classify a full shell command string across all segments and nested subshells."""
-    expanded = expand_commands(command, cwd)
+    eff_dialect = invocation_error.resolve_command_dialect(command, dialect=dialect)
+    expanded = expand_commands(command, cwd, dialect=eff_dialect)
     best = ("non-test", "none", 0, "", "", Path(cwd), [])
     for seg_cwds, raw_seg, tokens, _, _ in expanded:
         tier, fw, cnt, hint = classify_segment(raw_seg, tokens, policy)
@@ -2731,7 +2783,9 @@ def _segment_mutates_state_file(raw_seg, tokens, *, heredoc_body="", seg_cwd=Non
         for line in heredoc_body.splitlines():
             line_s = line.strip()
             if line_s and "t3-workflow-state.json" in line_s:
-                ltoks = _strip_shell_grammar(_read_shell(line_s)[1])
+                ltoks = _strip_shell_grammar(
+                    _read_shell(line_s, dialect=invocation_error.resolve_command_dialect(line_s))[1]
+                )
                 if _segment_mutates_state_file(line_s, ltoks):
                     return True
     return False

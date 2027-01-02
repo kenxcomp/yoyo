@@ -1,6 +1,7 @@
 """Cross-platform process identity helpers, 8-row Windows observe() total function, PF-1 resolver, and bounded execution."""
 from collections import namedtuple
 import errno
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -163,12 +164,49 @@ def _is_explicit_path(prog):
     return "/" in prog or "\\" in prog or (len(prog) >= 2 and prog[1] == ":" and prog[0].isalpha())
 
 
-def _is_absolute_windows_or_posix(path_str):
-    if not path_str:
-        return False
-    if path_str.startswith(("/", "\\")):
-        return True
-    return len(path_str) >= 3 and path_str[1] == ":" and path_str[2] in ("/", "\\")
+def _extract_drive(path_str):
+    if len(path_str) >= 2 and path_str[1] == ":" and path_str[0].isalpha():
+        return path_str[:2]
+    return ""
+
+
+def _join_path_str(base_str, part):
+    if _extract_drive(base_str) or base_str.startswith(("\\\\", "//")):
+        return ntpath.normpath(ntpath.join(base_str, part))
+    return str(Path(base_str) / part)
+
+
+def _split_parent_name(path_str):
+    idx = max(path_str.rfind("\\"), path_str.rfind("/"))
+    if idx < 0:
+        return "", path_str
+    parent = path_str[:idx]
+    if len(parent) == 2 and parent[1] == ":":
+        parent += path_str[idx]
+    elif not parent:
+        parent = path_str[idx]
+    return parent, path_str[idx + 1 :]
+
+
+def _resolve_windows_path(raw_path, cwd_path):
+    """Resolve explicit executables and PATH entries against `cwd_path`, binding root-relative paths to `cwd`'s drive."""
+    cwd_str = str(cwd_path)
+    cwd_drive = _extract_drive(cwd_str)
+    if not raw_path:
+        return cwd_str
+    if raw_path.startswith(("\\\\", "//")):
+        return raw_path
+    raw_drive = _extract_drive(raw_path)
+    if raw_drive:
+        if len(raw_path) >= 3 and raw_path[2] in ("\\", "/"):
+            return raw_path
+        if cwd_drive and raw_drive.lower() == cwd_drive.lower():
+            remainder = raw_path[2:]
+            return _join_path_str(cwd_str, remainder) if remainder else cwd_str
+        return raw_path
+    if raw_path[0] in ("\\", "/"):
+        return f"{cwd_drive}{raw_path}" if cwd_drive else raw_path
+    return _join_path_str(cwd_str, raw_path)
 
 
 def _split_path_entries(path_str):
@@ -188,24 +226,25 @@ def _check_candidate_file(candidate_str):
 
 def _actual_entry_path(parent_dir, filename):
     """Return `parent_dir / actual_name` preserving on-disk casing on case-insensitive filesystems."""
+    parent_str = str(parent_dir)
     try:
-        entries = os.listdir(parent_dir)
+        entries = os.listdir(parent_str)
     except OSError:
-        return str(Path(parent_dir) / filename)
+        return _join_path_str(parent_str, filename)
     if filename in entries:
-        return str(Path(parent_dir) / filename)
+        return _join_path_str(parent_str, filename)
     target_lower = filename.lower()
     for entry in entries:
         if entry.lower() == target_lower:
-            return str(Path(parent_dir) / entry)
-    return str(Path(parent_dir) / filename)
+            return _join_path_str(parent_str, entry)
+    return _join_path_str(parent_str, filename)
 
 
 def resolve_windows_executable(exec_argv, *, cwd, env):
     """Resolve a native Windows executable path enforcing PF-1 (reject `.cmd`/`.bat` explicit or PATHEXT-resolved).
 
     Explicit paths resolve against `cwd`; bare names resolve against `env["PATH"]` + `PATHEXT`
-    (relative PATH entries resolved against `cwd`, no implicit CWD search).
+    (relative and root-relative PATH entries resolved against `cwd`, no implicit CWD search).
     Raises `FileNotFoundError` (`exec-not-found`), `PermissionError` (`exec-permission`), or
     `OSError` (`exec-os-error`, including `.cmd`/`.bat` rejection directing to a native executable).
     """
@@ -215,32 +254,31 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
     _reject_batch_target(prog)
     search_env = os.environ if env is None else env
     pathext = _parse_pathext(search_env)
+    pathext_lower = {e.lower() for e in pathext}
     pathext_variants = []
     for e in pathext:
         for suffix in dict.fromkeys((e, e.lower())):
             if suffix not in pathext_variants:
                 pathext_variants.append(suffix)
     cwd_path = Path(cwd) if cwd is not None else Path.cwd()
+    _, ext = ntpath.splitext(prog)
+    ext_lower = ext.lower()
 
     if _is_explicit_path(prog):
-        cand = prog if _is_absolute_windows_or_posix(prog) else str(cwd_path / prog)
-        _, ext = os.path.splitext(prog)
-        if ext:
-            _reject_batch_target(cand)
-            kind = _check_candidate_file(cand)
-            if kind == "file":
-                return cand
-            if kind == "dir":
-                raise PermissionError(errno.EACCES, "executable target is a directory", cand)
-            raise FileNotFoundError(errno.ENOENT, f"executable not found: {prog}", cand)
+        cand = _resolve_windows_path(prog, cwd_path)
+        if ext and ext_lower in pathext_lower:
+            probes = (cand,)
+        elif ext:
+            probes = (cand, *(cand + suffix for suffix in pathext_variants))
+        else:
+            probes = (*(cand + suffix for suffix in pathext_variants), cand)
         saw_dir = False
-        probes = [*(cand + suffix for suffix in pathext_variants), cand]
         for probe in probes:
             kind = _check_candidate_file(probe)
             if kind == "file":
                 _reject_batch_target(probe)
-                probe_path = Path(probe)
-                return _actual_entry_path(probe_path.parent, probe_path.name)
+                parent, name = _split_parent_name(probe)
+                return _actual_entry_path(parent, name) if parent else probe
             if kind == "dir":
                 saw_dir = True
         if saw_dir:
@@ -248,9 +286,6 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
         raise FileNotFoundError(errno.ENOENT, f"executable not found: {prog}", cand)
 
     path_val = _env_ci(search_env, "PATH") or ""
-    _, ext = os.path.splitext(prog)
-    ext_lower = ext.lower()
-    pathext_lower = {e.lower() for e in pathext}
     if ext and ext_lower in pathext_lower:
         names = (prog,)
     elif ext:
@@ -263,13 +298,13 @@ def resolve_windows_executable(exec_argv, *, cwd, env):
         # No implicit CWD search for empty PATH entries.
         if not entry:
             continue
-        base_dir = Path(entry) if _is_absolute_windows_or_posix(entry) else (cwd_path / entry)
+        base_dir_str = _resolve_windows_path(entry, cwd_path)
         for name in names:
-            probe = str(base_dir / name)
+            probe = _join_path_str(base_dir_str, name)
             kind = _check_candidate_file(probe)
             if kind == "file":
                 _reject_batch_target(probe)
-                return _actual_entry_path(base_dir, name)
+                return _actual_entry_path(base_dir_str, name)
             if kind == "dir":
                 saw_dir = True
 
