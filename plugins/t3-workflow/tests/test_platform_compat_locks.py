@@ -16,6 +16,7 @@ from platform_compat import (
     acquire_file_lock,
     atomic_replace,
     atomic_write_bytes,
+    ensure_private_dir,
     publish_immutable_bytes,
     release_file_lock,
 )
@@ -66,8 +67,10 @@ class PlatformLocks(unittest.TestCase):
         self.assertTrue(file.exists(), "Child did not start holding the file")
 
     def test_windows_checked_reader_and_atomic_replace_retry_exhaustion(self):
-        destination = self.home / "record"
-        source = self.home / "pending"
+        private_dir = self.home / "locked"
+        ensure_private_dir(private_dir, create=True)
+        destination = private_dir / "record"
+        source = private_dir / "pending"
         def seed(path, payload):
             if sys.platform == "win32":
                 atomic_write_bytes(path, payload)
@@ -118,7 +121,7 @@ class PlatformLocks(unittest.TestCase):
                 self.assertGreater(len(attempts), 1)
                 self.assertAlmostEqual(clock.now, cap)
                 self.assertEqual(destination.read_bytes(), b"next")
-                self.assertEqual(list(self.home.iterdir()), [destination])
+                self.assertEqual(list(private_dir.iterdir()), [destination])
 
     def test_windows_case_distinct_command_id_fails_closed(self):
         repo = self.repo()
