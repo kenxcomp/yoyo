@@ -59,6 +59,25 @@ NATIVE_WINDOWS_TARGETS = (
     ("test_preferences_native", None, {}),
 )
 
+# Methods excluded only on Windows (POSIX-only checks that still run on POSIX CI).
+WIN32_ONLY_EXCLUDED_METHODS = {
+    ("test_platform_compat_security", "PlatformSecurity"): frozenset(
+        {"test_posix_private_modes_and_symlink_rejection"}
+    ),
+    ("test_platform_compat_unit", "LocksAndSecurityPosixUnitTests"): frozenset(
+        {
+            "test_publish_immutable_bytes_posix_link_error_leaves_destination_absent",
+            "test_read_checked_bytes_rejects_fifo_without_blocking",
+        }
+    ),
+    ("test_platform_compat_unit", "AdoptedModulesUnitTests"): frozenset(
+        {
+            "test_manage_hooks_preserves_0600_mode_on_install_and_uninstall",
+            "test_posix_symlinked_ancestors_and_windows_mode_rejection",
+        }
+    ),
+}
+
 # Documented POSIX-only skips allowed when running the Windows manifest on non-Windows hosts.
 WINDOWS_ONLY_SKIP_REASONS = frozenset(
     {
@@ -97,8 +116,73 @@ def check_no_top_level_fcntl():
     return violations
 
 
-def build_suite(loader=None):
+def _is_win32_skip_decorator(dec):
+    """Return True if decorator AST node is @unittest.skipIf(sys.platform == 'win32', ...) or @skip(...)."""
+    if not isinstance(dec, ast.Call):
+        return False
+    func = dec.func
+    name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+    if name == "skip":
+        return True
+    if name != "skipIf" or not dec.args:
+        return False
+    cond = dec.args[0]
+    if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.Eq):
+        left, right = cond.left, cond.comparators[0]
+        is_platform = (
+            isinstance(left, ast.Attribute)
+            and isinstance(left.value, ast.Name)
+            and left.value.id == "sys"
+            and left.attr == "platform"
+        )
+        is_win32 = isinstance(right, ast.Constant) and right.value == "win32"
+        return is_platform and is_win32
+    return False
+
+
+def _calls_skip_test(fn_node):
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "skipTest":
+                return True
+    return False
+
+
+def check_no_win32_skipped_targets():
+    """Verify no test selected for win32 carries a win32 skipIf decorator or runtime skipTest()."""
+    suite, _ = build_suite(platform="win32")
+    selected = {}
+    for test in _iter_tests(suite):
+        mod_name = test.__class__.__module__
+        cls_name = test.__class__.__name__
+        method_name = getattr(test, "_testMethodName", "")
+        selected.setdefault(mod_name, set()).add((cls_name, method_name))
+
+    violations = []
+    for mod_name, pairs in sorted(selected.items()):
+        path = TESTS_DIR / f"{mod_name}.py"
+        if not path.is_file():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if not isinstance(item, ast.FunctionDef):
+                    continue
+                if (node.name, item.name) not in pairs:
+                    continue
+                if any(_is_win32_skip_decorator(d) for d in item.decorator_list):
+                    violations.append(f"{mod_name}.{node.name}.{item.name} has win32 skip decorator")
+                if _calls_skip_test(item):
+                    violations.append(f"{mod_name}.{node.name}.{item.name} calls skipTest()")
+    return violations
+
+
+def build_suite(loader=None, *, platform=None):
     """Resolve every manifest entry into a single TestSuite, failing closed on empty or missing targets."""
+    target_platform = sys.platform if platform is None else platform
     for entry in (str(WORKFLOW_ROOT), str(TESTS_DIR)):
         if entry not in sys.path:
             sys.path.insert(0, entry)
@@ -112,17 +196,43 @@ def build_suite(loader=None):
             tests = list(_iter_tests(loaded))
             if not tests:
                 raise AssertionError(f"manifest target {mod_name} resolved 0 tests")
+            kept = []
+            seen_by_cls = {}
             for test in tests:
                 if test.__class__.__name__ == "_FailedTest":
                     raise AssertionError(f"manifest target {mod_name} failed to load: {test.id()}")
-            root_suite.addTests(tests)
-            counts[mod_name] = len(tests)
+                cls_name = test.__class__.__name__
+                method_name = getattr(test, "_testMethodName", "")
+                excluded = set(excluded_map.get(cls_name, frozenset()))
+                if target_platform == "win32":
+                    excluded |= set(WIN32_ONLY_EXCLUDED_METHODS.get((mod_name, cls_name), frozenset()))
+                if method_name in excluded:
+                    seen_by_cls.setdefault(cls_name, set()).add(method_name)
+                    continue
+                kept.append(test)
+            expected_by_cls = {cls: set(methods) for cls, methods in excluded_map.items()}
+            if target_platform == "win32":
+                for (m, cls), methods in WIN32_ONLY_EXCLUDED_METHODS.items():
+                    if m == mod_name:
+                        expected_by_cls.setdefault(cls, set()).update(methods)
+            for cls, expected in expected_by_cls.items():
+                missing = expected - seen_by_cls.get(cls, set())
+                if missing:
+                    raise AssertionError(
+                        f"manifest target {mod_name}.{cls} excluded non-existent methods: {sorted(missing)}"
+                    )
+            if not kept:
+                raise AssertionError(f"manifest target {mod_name} resolved 0 tests")
+            root_suite.addTests(kept)
+            counts[mod_name] = len(kept)
             continue
 
         for cls_name in classes:
             target = f"{mod_name}.{cls_name}"
             loaded = loader.loadTestsFromName(target)
-            excluded = excluded_map.get(cls_name, frozenset())
+            excluded = set(excluded_map.get(cls_name, frozenset()))
+            if target_platform == "win32":
+                excluded |= set(WIN32_ONLY_EXCLUDED_METHODS.get((mod_name, cls_name), frozenset()))
             kept = []
             seen_excluded = set()
             for test in _iter_tests(loaded):
@@ -157,7 +267,7 @@ def main(argv=None):
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output.")
     args = parser.parse_args(argv)
 
-    violations = check_no_top_level_fcntl()
+    violations = check_no_top_level_fcntl() + check_no_win32_skipped_targets()
     if violations:
         for v in violations:
             print(f"MANIFEST ERROR: {v}", file=sys.stderr)

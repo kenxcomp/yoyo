@@ -1,10 +1,13 @@
 """Exercise pre-execution evidence through the native Python API."""
 import hashlib
 import os
+import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from home_isolation import isolate_home
+from platform_compat import is_symlink_or_reparse_point
 from policy import invocation_error
 
 
@@ -57,11 +60,29 @@ class NativeInvocationEvidence(unittest.TestCase):
         verify = invocation_error.verify_legacy_evidence_file
         self.assertEqual(verify(evidence, **options), hashlib.sha256(raw).hexdigest())
         alias = self.home / "alias.txt"
+        created_junction = False
         try:
             alias.symlink_to(evidence)
         except OSError as exc:
             if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
                 raise
-            self.skipTest("Windows account cannot create file symbolic links")
-        with self.assertRaisesRegex(ValueError, "LEGACY_EVIDENCE_INVALID"):
-            verify(alias, **options)
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(self.home)],
+                check=True,
+                capture_output=True,
+                timeout=10,
+            )
+            created_junction = True
+        try:
+            self.assertTrue(is_symlink_or_reparse_point(alias))
+            with self.assertRaisesRegex(ValueError, "LEGACY_EVIDENCE_INVALID"):
+                verify(alias, **options)
+            if created_junction:
+                with patch.object(invocation_error, "is_symlink_or_reparse_point", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "LEGACY_EVIDENCE_INVALID"):
+                        verify(evidence, **options)
+        finally:
+            if created_junction:
+                alias.rmdir()
+            else:
+                alias.unlink(missing_ok=True)

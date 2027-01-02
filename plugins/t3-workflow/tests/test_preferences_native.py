@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -269,6 +270,22 @@ class NativePreferences(unittest.TestCase):
         original = preferences.locked_strategy
         target = Path.home() / "elsewhere.json"
 
+        def make_alias(alias, dest, *, is_dir=False):
+            try:
+                alias.symlink_to(dest, target_is_directory=is_dir)
+                return lambda: alias.unlink()
+            except OSError as exc:
+                if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                junction_target = dest if is_dir else dest.parent
+                subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(junction_target)],
+                    check=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                return lambda: alias.rmdir()
+
         def copy():
             return preferences.copy_scope_layer_if_absent("thread", keys["thread"], "b" * 64)
 
@@ -277,29 +294,23 @@ class NativePreferences(unittest.TestCase):
                 self._write_strategy(keys, metrics=metrics)
                 raw = strategy.read_bytes()
                 strategy.rename(target)
-                try:
-                    strategy.symlink_to(target)
-                except OSError as exc:
-                    target.rename(strategy)
-                    if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
-                        raise
-                    self.skipTest("Windows account cannot create file symbolic links")
+                remove_alias = make_alias(strategy, target, is_dir=False)
                 try:
                     with self.assertRaisesRegex(ValueError, "unsafe strategy path"):
                         copy()
                 finally:
-                    strategy.unlink()
+                    remove_alias()
                     target.rename(strategy)
 
                 @contextmanager
                 def replace_after_lock(*args, **kwargs):
                     with original(*args, **kwargs) as path:
                         strategy.rename(target)
-                        strategy.symlink_to(target)
+                        cleanup = make_alias(strategy, target, is_dir=False)
                         try:
                             yield path
                         finally:
-                            strategy.unlink()
+                            cleanup()
                             target.rename(strategy)
 
                 with patch.object(preferences, "locked_strategy", replace_after_lock):
@@ -309,21 +320,21 @@ class NativePreferences(unittest.TestCase):
 
                 lock = strategy.with_suffix(".lock")
                 lock.rename(lock.with_suffix(".saved"))
-                lock.symlink_to(target)
+                remove_lock_alias = make_alias(lock, target, is_dir=False)
                 try:
                     with self.assertRaises((ValueError, OSError)):
                         copy()
                 finally:
-                    lock.unlink()
+                    remove_lock_alias()
                     lock.with_suffix(".saved").rename(lock)
 
                 real = strategy.parent.with_name("real")
                 strategy.parent.rename(real)
-                strategy.parent.symlink_to(real, target_is_directory=True)
+                remove_dir_alias = make_alias(strategy.parent, real, is_dir=True)
                 try:
                     with self.assertRaisesRegex(ValueError, "unsafe strategy path"):
                         copy()
                     self.assertEqual((real / strategy.name).read_bytes(), raw)
                 finally:
-                    strategy.parent.unlink()
+                    remove_dir_alias()
                     real.rename(strategy.parent)

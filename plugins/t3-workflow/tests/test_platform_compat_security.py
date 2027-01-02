@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 from communication import state, store
 from communication.contracts import digest
@@ -75,13 +76,31 @@ class PlatformSecurity(unittest.TestCase):
         displaced = self.home / "displaced-config"
         anchor.rename(displaced)
         self.alias_directory(anchor, displaced)
-        for operation in (
-            lambda: preferences.read_preferences({}),
-            lambda: preferences.save_preferences({}, scope="global", revision=updated["revision"], tier="standard"),
-        ):
-            with self.subTest(operation=operation):
-                with self.assertRaisesRegex((ValueError, OSError), "unsafe strategy (path|directory)"):
-                    operation()
+        if sys.platform == "win32":
+            for operation in (
+                lambda: preferences.read_preferences({}),
+                lambda: preferences.save_preferences({}, scope="global", revision=updated["revision"], tier="standard"),
+            ):
+                with self.subTest(operation=operation):
+                    with self.assertRaisesRegex((ValueError, OSError), "unsafe strategy (path|directory)"):
+                        operation()
+        else:
+            # POSIX retains its existing symlink policy for ~/.config dotfiles layouts,
+            # while Windows mode rejects reparse-point ~/.config anchors fail-closed.
+            linked = preferences.read_preferences({})
+            self.assertEqual(linked["effective"]["tier"], "deep")
+            saved = preferences.save_preferences({}, scope="global", revision=linked["revision"], tier="standard")
+            self.assertEqual(saved["effective"]["tier"], "standard")
+            restored = preferences.save_preferences({}, scope="global", revision=saved["revision"], tier="deep")
+            self.assertEqual(restored["effective"]["tier"], "deep")
+            with patch.object(preferences, "is_windows", return_value=True):
+                for operation in (
+                    lambda: preferences.read_preferences({}),
+                    lambda: preferences.save_preferences({}, scope="global", revision=restored["revision"], tier="standard"),
+                ):
+                    with self.subTest(windows_mode=operation):
+                        with self.assertRaisesRegex((ValueError, OSError), "unsafe strategy (path|directory)"):
+                            operation()
         if sys.platform == "win32":
             anchor.rmdir()
         else:

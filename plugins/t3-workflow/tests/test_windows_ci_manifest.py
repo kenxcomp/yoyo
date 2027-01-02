@@ -25,12 +25,22 @@ class WindowsCiManifest(unittest.TestCase):
         self.assertNotIn("T3_WORKFLOW_METRICS", os.environ)
         self.assertEqual(os.environ.get("USERPROFILE"), str(self.home))
 
-        # 2. Verify zero listed native Windows test modules import fcntl at module top level.
+        # 2. Verify zero listed native Windows test modules import fcntl at module top level,
+        # and zero tests selected for win32 carry win32 skipIf decorators or skipTest() calls.
         self.assertEqual(manifest.check_no_top_level_fcntl(), [])
+        self.assertEqual(manifest.check_no_win32_skipped_targets(), [])
 
-        # 3. Verify every listed manifest target resolves with non-zero tests and zero load errors.
+        # 3. Verify every listed manifest target resolves with non-zero tests and zero load errors
+        # on both current platform and win32 selection.
         suite, counts = manifest.build_suite()
+        win32_suite, win32_counts = manifest.build_suite(platform="win32")
         self.assertGreater(suite.countTestCases(), 0)
+        self.assertGreater(win32_suite.countTestCases(), 0)
+        win32_ids = {t.id() for t in manifest._iter_tests(win32_suite)}
+        self.assertFalse(
+            any(tid.endswith(".test_posix_private_modes_and_symlink_rejection") for tid in win32_ids),
+            "POSIX-only mode-bit test must be excluded on win32",
+        )
         expected_modules = {
             "test_platform_compat_security",
             "test_platform_compat_locks",
