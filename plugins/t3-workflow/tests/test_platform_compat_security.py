@@ -64,6 +64,28 @@ class PlatformSecurity(unittest.TestCase):
         else:
             path.mkdir(mode=0o700)
 
+    def rewrite_file(self, path, data):
+        if sys.platform == "win32" and path.exists():
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetFileAttributesW.restype = ctypes.c_uint32
+            kernel32.SetFileAttributesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+            kernel32.SetFileAttributesW.restype = ctypes.c_int
+            attrs = kernel32.GetFileAttributesW(str(path))
+            if attrs != 0xFFFFFFFF:
+                cleared = attrs & ~(0x1 | 0x2 | 0x4)  # READONLY | HIDDEN | SYSTEM
+                if cleared != attrs:
+                    kernel32.SetFileAttributesW(str(path), cleared or 0x80)  # FILE_ATTRIBUTE_NORMAL
+        if path.exists():
+            with open(path, "r+b") as handle:
+                handle.seek(0)
+                handle.write(data)
+                handle.truncate()
+        else:
+            path.write_bytes(data)
+
     def test_preferences_fresh_home_anchor_creation_and_unsafe_anchor_rejection(self):
         anchor = self.home / ".config"
         strategy = anchor / "t3-workflow"
@@ -207,13 +229,13 @@ class PlatformSecurity(unittest.TestCase):
                                encoding="utf-8")
         self.assertEqual(test_gate.discover_context(child)["role"], "host")
         try:
-            git_pointer.write_text(f"gitdir: {alias.as_posix()}\n", encoding="utf-8")
+            self.rewrite_file(git_pointer, f"gitdir: {alias.as_posix()}\n".encode("utf-8"))
             self.assertEqual(self.git(child, "rev-parse", "HEAD"), head)
             with self.subTest(branch="direct host gitDir"):
                 self.assertIsNone(test_gate.discover_context(child))
         finally:
-            git_pointer.write_bytes(pointer_bytes)
-            child_state.unlink()
+            self.rewrite_file(git_pointer, pointer_bytes)
+            child_state.unlink(missing_ok=True)
 
         # Give the linked candidate a valid registration that would win if the reader followed the alias.
         delegates = [dict(terminalState="active", canonicalWorktreePath=str(child))]
